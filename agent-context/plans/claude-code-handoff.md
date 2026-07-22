@@ -1,0 +1,37 @@
+# Claude Code Handoff Plan
+
+## Snapshot
+
+`index.html` (bundle root) is a complete first implementation of Oplay: library + reader UI, four format parsers, Kokoro TTS pipeline with sentence streaming/prefetch, per-document position persistence, and the full settings surface. It was written and statically checked (Node syntax check, DOM id cross-reference, tag balance) in one chat session on 2026-07-23 but has **never run in a browser**. Assume runtime bugs exist; the job now is to make it real.
+
+## Immediate next tasks
+
+1. **Live smoke test.** Serve locally (`npx serve .`), open in Chrome. Done when: import one file of each format (txt, md, epub, pdf) → tap-to-play works → position survives a reload → voice/speed changes apply mid-listen → engine switch (WebGPU↔WASM) reloads the model and resumes. Watch the console; the most likely breakage points are pdf.js worker/module wiring, kokoro-js 1.2.1 API drift (`tts.voices` shape, `RawAudio` fields `audio`/`sampling_rate`), and EPUB path resolution on real books.
+2. **Fix what the smoke test surfaces.** Keep fixes inside the existing module sections; preserve the epoch-check-after-every-await pattern ([tts-pipeline.md](../wiki/tts-pipeline.md)).
+3. **Bound the audio cache.** Evict `AudioBuffer`s more than ~10 sentences behind the playhead (keep everything ahead). See decisions #005 and the memory numbers in [tts-pipeline.md](../wiki/tts-pipeline.md).
+4. **Media Session API.** Register play/pause/prev/next handlers + metadata (doc title as track, "Oplay" as artist) so lock-screen/hardware keys work. While there, check whether background-tab throttling stalls the sentence loop and mitigate if so.
+5. **Deploy to GitHub Pages.** The user's standard pattern for tools like this — a repo with `index.html` at root is sufficient.
+
+Deferred / nice-to-have (don't start unprompted): PDF paragraph heuristics, EPUB TOC chapter navigation, per-document voice override, offline PWA shell, audio export.
+
+## Context the next agent needs
+
+- **Read [architecture.md](../wiki/architecture.md) → "Concurrency model" before touching playback.** The `player.epoch` + `genChain` pair is what keeps seek/pause/prefetch race-free; every new `await` in the playback path needs an epoch check after it.
+- **Chunk indices are sacred.** Rendering, cache, highlight, and the persisted `position` all share the flat sentence index. Changing `chunkSentences()` shifts saved positions in already-imported docs ([data-model.md](../wiki/data-model.md)).
+- **pdf.js main module and worker versions must match** (both pinned 4.4.168). Version bumps go to both URLs.
+- **CDN reality:** kokoro-js comes from jsdelivr (not on cdnjs) — the app cannot run inside claude.ai's artifact preview CSP; it needs a real static server. All other deps are cdnjs (decisions #006).
+- **Cache key mix:** the `cache` Map holds numeric keys (buffers) *and* `"pending:"+i` string keys (in-flight markers). Iterate accordingly if you add eviction.
+- **Design system:** all colors/type derive from `:root` tokens; the visual direction is a deliberate decision (decisions #007) — extend it, don't replace it.
+- Two bugs were already found and fixed in review (speed-label formatting; voice-list/settings desync after model load) — pattern-match for similar seams: UI mirrored in two places (transport + drawer) must stay in sync via `setVoice`/`setSpeed`.
+- The user is a senior JS engineer; skip beginner explanations, surface trade-offs directly.
+
+## Definition of done (current milestone)
+
+The app runs end-to-end in Chrome (WebGPU) and Firefox (WASM): all four formats import and read aloud; positions, library, and settings persist across reloads; the audio cache is bounded; Media Session controls work; it's deployed on GitHub Pages under a user-approved name.
+
+## Pointers
+
+- Project map: `../outline.md`
+- Wiki: `../wiki/index.md` — [architecture](../wiki/architecture.md) · [data model](../wiki/data-model.md) · [TTS pipeline](../wiki/tts-pipeline.md) · [parsing](../wiki/parsing.md) · [decisions](../wiki/decisions.md)
+- Agent instructions: root `CLAUDE.md`
+- The app itself: root `index.html`

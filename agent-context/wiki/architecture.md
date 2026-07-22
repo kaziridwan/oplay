@@ -1,0 +1,73 @@
+# Architecture
+
+Everything lives in `index.html`: `<style>` (design system), `<body>` (static shell), and one `<script type="module">` using top-level await. The module is organized in banner-commented sections; treat those banners as the file's table of contents.
+
+## Module map (in file order)
+
+| Section | Responsibility | Key symbols |
+|---|---|---|
+| IndexedDB helpers | promise wrappers over the `oplay` db | `idbPut/idbGet/idbAll/idbDel`, `tx()` |
+| Settings | defaults + persistence in the `kv` store | `settings`, `saveSettings()` |
+| Parsing | file → `{sections}` normalized structure | `importFile()`, `parsePlain/Markdown/Pdf/Epub`, `chunkSentences()`, `blocksFromDom()` |
+| Rendering | library sidebar + reader page | `renderLibrary()`, `openDoc()`, `showHero()`, `removeDoc()` |
+| TTS engine | lazy model load, engine resolution, voices | `ensureModel()`, `resolvedEngine()`, `populateVoices()`, `modelStatus()` |
+| Player | sentence queue, prefetch, playback, position | `player`, `playFrom()`, `loop()`, `synth()`, `prefetch()`, `togglePlay()`, `step()`, `markActive()`, `savePosition()` |
+| UI wiring | transport, settings drawer, keyboard, drag-drop, file input | event listeners only — no logic beyond dispatch |
+| Init | restore settings/library, open most recent doc | bottom of the module |
+
+## Runtime state
+
+```js
+state = {
+  docs: [...],   // full library, sorted by lastOpenedAt desc (docs are small: text only)
+  doc:  {...},   // currently open document (same object as its entry in docs)
+  flat: [{text, el}, ...],  // the open doc flattened to sentence chunks; index === position
+}
+player = { epoch, playing, paused, curr, source }
+cache  = Map(sentenceIndex -> AudioBuffer, "pending:i" -> true)   // see decisions #005
+```
+
+`state.flat` is the load-bearing structure: its **index** is simultaneously the DOM highlight target (`el`), the playback queue position, the cache key, and the persisted reading position. Any change to chunking therefore invalidates saved positions (see [data-model.md](data-model.md)).
+
+## Data flow
+
+```
+file → importFile() → {sections[][]} → idbPut(docs) → openDoc()
+                                                        │ builds DOM spans + state.flat
+tap sentence ─────────────► playFrom(i) ──► ensureModel()
+        keyboard/transport ──┘                │
+                                              ▼
+                              loop(epoch):  markActive(i) → savePosition(i)
+                                            buf = cache ∥ synth(text)   ← genChain serializes ONNX
+                                            prefetch(i+1), prefetch(i+2)
+                                            await playBuffer(buf)       ← Web Audio
+                                            curr++
+```
+
+## Concurrency model (read before touching the player)
+
+Two primitives keep the async code safe; both are essential:
+
+1. **`player.epoch`** — a monotonically increasing integer. Every seek/stop bumps it; `loop()` and `playFrom()` re-check `ep === player.epoch` after **every** `await`. A stale loop silently returns. If you add any new `await` inside the playback path, add the epoch check after it.
+2. **`genChain`** — a self-extending promise chain that serializes all `tts.generate()` calls (the ONNX session is single-flight). `prefetch()` rides the same chain, so lookahead never races the foreground synthesis. The chain swallows its own rejections (`genChain = p.catch(()=>{})`) so one failure doesn't poison it.
+
+Pause is a third, orthogonal mechanism: `AudioContext.suspend()` freezes output without touching epoch or the chain (decisions #004).
+
+## DOM structure of the reader
+
+`openDoc()` builds one `<p>` per paragraph containing one `<span class="s" data-i="N">` per sentence, all appended via a `DocumentFragment`. A **single delegated click listener** on `#page` maps `.s` clicks to `playFrom(+dataset.i)` — never attach per-span listeners (books produce 10⁴–10⁵ spans). Section labels (`.section-label`) come from EPUB chapter headings / PDF page numbers.
+
+The active sentence gets `.s.active` (brass wash, `box-decoration-break: clone` for multi-line highlights). `#rail i` height mirrors overall progress.
+
+## UI surfaces
+
+- **Sidebar** `#sidebar`: brand, library cards (`renderLibrary()`), model status chip (`#model-chip`) with download progress. Becomes an off-canvas drawer ≤ 880 px.
+- **Topbar**: doc title + settings gear.
+- **Reader** `#reader`: hero empty-state or `#page`; bottom padding clears the transport.
+- **Transport** `#transport`: prev / play-pause / next, mono sentence counter, quick voice + speed. `.busy` pulses the play button while synthesis is blocking playback.
+- **Settings drawer** `#settings` + `#scrim`: voice, speed (mirrored with transport controls via `setVoice()/setSpeed()`), backend/precision selects, "Load model now", auto-scroll toggle, shortcut list.
+- **Global**: `#toast`, full-window `#dropzone`, hidden `#file-input`.
+
+## CSS system
+
+All tokens in `:root` (palette, four font stacks, `--transport-h`). Notables: `prefers-reduced-motion` kills all transitions/smooth-scroll globally; focus is `:focus-visible` brass outline; responsive breakpoint is a single `@media (max-width: 880px)` block. See decisions #007 for the design rationale — derive any new UI from the existing tokens.

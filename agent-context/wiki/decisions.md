@@ -1,0 +1,69 @@
+# Decisions
+
+ADR-style log. Newest at the top. Each entry should let a future agent understand *why* without re-deriving it. All entries below date from the initial build session (2026-07-23).
+
+## 008. "Oplay" as project name
+
+- **Status:** finalized
+- **Context:** the app needed a wordmark for the empty-state hero and brand row, and a canonical name for deployment and internal reference.
+- **Decision:** "Oplay" — a concise, memorable name combining the sense of "play" with a global feel.
+- **Rationale:** short, distinctive, easy to remember and type. Finalized after the initial prototype.
+- **Alternatives considered:** "Tonearm" (earlier metaphor: the phonograph arm that reads the record; replaced for brevity).
+
+## 007. Visual direction: ink / parchment / brass, Literata for reading
+
+- **Status:** accepted
+- **Context:** the user has a strong aesthetic bar (builds design tools). The app is a *reading* surface used plausibly at night.
+- **Decision:** dark ink-blue chrome (`#12151c`/`#181c25`), warm parchment text (`#e6e1d3`), single brass accent (`#d9a441`). Type: Instrument Serif (display/wordmark), Literata (reading body — a face designed for e-readers), Archivo (UI), Spline Sans Mono (counters). Signature element: the active-sentence "playhead" (brass wash + underline via `box-decoration-break: clone`) plus a thin brass progress rail on the reader's right edge.
+- **Rationale:** avoids template-default palettes; the one bold element (playhead) is the app's core interaction, so decoration and function coincide.
+- **Alternatives considered:** paper-white reading pane on dark chrome (rejected: night-listening use case); cream + terracotta (rejected as a generic default).
+
+## 006. CDN dependencies; kokoro-js from jsdelivr
+
+- **Status:** accepted
+- **Context:** zero-build constraint means dependencies come from CDNs. cdnjs hosts JSZip, marked, and pdf.js, but not `kokoro-js`.
+- **Decision:** JSZip + marked as classic script tags and pdf.js as a dynamic module import, all from cdnjs; `kokoro-js` as a dynamic `import()` from `https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm`, loaded only when the model is first needed.
+- **Rationale:** dynamic imports keep initial load instant (pdf.js and kokoro are each hundreds of KB of JS); jsdelivr `+esm` is the only no-build way to get kokoro-js + its transformers.js dependency tree.
+- **Consequences:** the claude.ai artifact preview's CSP blocks jsdelivr, so the app must be served by the user (local server / GitHub Pages). Pinned versions: kokoro-js 1.2.1, pdf.js 4.4.168 (worker URL **must** match the main module version), JSZip 3.10.1, marked 12.0.2.
+
+## 005. Audio cache keyed by sentence index, invalidated on voice/speed change
+
+- **Status:** accepted
+- **Context:** users scrub back and forth; regenerating identical audio wastes seconds per sentence on WASM.
+- **Decision:** `Map` of sentence index → decoded `AudioBuffer`, tagged with `voice|speed`; any change of either clears the whole cache (`cacheCheck()`). In-flight generations are marked with `"pending:"+i` keys to prevent duplicate prefetch.
+- **Rationale:** replaying recent sentences is instant; the tag check is O(1) and runs each loop iteration, so a mid-playback settings change cleanly applies "from the next sentence."
+- **Alternatives considered:** keying entries by `(index, voice, speed)` and keeping multiple variants (rejected: multiplies memory for a rare use case).
+- **Known gap:** cache is unbounded within a document session — needs eviction (tracked in the plan).
+
+## 004. Pause via `AudioContext.suspend()`
+
+- **Status:** accepted
+- **Context:** pausing by stopping the current `AudioBufferSource` would lose intra-sentence position; sentences can be ~20 s long.
+- **Decision:** pause suspends the AudioContext (playback freezes mid-sample, the pending `onended` promise simply waits); resume calls `resume()`. Hard stops (seek, doc switch) go through `stopAll()`, which bumps the player epoch and stops the source.
+- **Rationale:** exact-position resume with ~4 lines of code; the epoch counter already guards every await point, so suspended-then-seek is safe.
+- **Alternatives considered:** track playback offset and restart the buffer at an offset (more code, same result); restart current sentence on resume (rejected: annoying on long sentences).
+
+## 003. Store parsed sections in IndexedDB, not the original file
+
+- **Status:** accepted
+- **Context:** the library must reopen instantly and remember position; PDFs/EPUBs are slow to parse.
+- **Decision:** at import time, every format is reduced to `sections[] → paras[] → sentence chunks[]` and that structure is what's persisted. Original file bytes are discarded.
+- **Rationale:** reopening any document is a pure render (no pdf.js/JSZip load); position can be a simple flat sentence index; storage stays modest (text only).
+- **Consequences / trade-off:** parser improvements don't retroactively apply to already-imported documents (they'd need re-import), and the original file can't be recovered from the app. If this becomes painful, add an optional `blob` field to the doc record — schema bump not required (`docs` is schemaless beyond `keyPath`).
+- **Alternatives considered:** store the raw file and re-parse on open (rejected: multi-second opens for big EPUBs/PDFs, and parse output could differ across parser versions, corrupting saved positions).
+
+## 002. Per-sentence `tts.generate()` + custom prefetch, not `tts.stream()`
+
+- **Status:** accepted
+- **Context:** kokoro-js offers a built-in streaming API (`TextSplitterStream` + `tts.stream()`), which the ttslab.dev demo uses. Oplay needs: start-anywhere seek, exact sentence↔audio alignment for highlighting, replay without regeneration, and settings changes that apply mid-listen.
+- **Decision:** Oplay does its own sentence chunking at import time and drives `tts.generate(sentence, {voice, speed})` one sentence at a time through a serialized promise chain (`genChain`), with a 2-sentence prefetch ahead of the playhead. Playback chains decoded `AudioBuffer`s; an epoch counter cancels stale loops on every seek.
+- **Rationale:** `stream()` owns its own splitting and yields a forward-only sequence — no seek, no stable indices to key the highlight or cache on. Owning the pipeline makes chunk boundaries the single source of truth shared by rendering, playback, cache, and persistence.
+- **Alternatives considered:** `tts.stream()` with restart-on-seek (rejected: restart latency on every tap, no replay cache, index bookkeeping duplicated anyway); Web Worker for inference (deferred: WebGPU inference doesn't block the main thread much; WASM might justify a worker later).
+
+## 001. Single-file, zero-build vanilla app
+
+- **Status:** accepted
+- **Context:** the user asked for a browser-only app and separately maintains single-file tools (font editor, PDF imposition tool) deployed to GitHub Pages.
+- **Decision:** one `index.html` containing markup, CSS, and a single ES module; no framework, bundler, or package.json.
+- **Rationale:** matches the user's established deployment pattern (drop on GitHub Pages), keeps the whole system inspectable in one read, and nothing in the brief needs framework-level state management.
+- **Alternatives considered:** Vite + React (rejected: build step contradicts the "single deployable file" pattern for no capability gain here).
