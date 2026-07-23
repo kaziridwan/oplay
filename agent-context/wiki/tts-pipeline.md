@@ -1,11 +1,13 @@
 # TTS pipeline
 
-From tap to sound: model loading, engine selection, the synthesis queue, and playback/pause semantics. Companion to the concurrency section of [architecture.md](architecture.md); the "why" lives in [decisions.md](decisions.md) #002/#004/#005.
+From tap to sound: model loading, engine selection, the synthesis queue, and playback/pause semantics. Companion to the concurrency section of [architecture.md](architecture.md); the "why" lives in [decisions.md](decisions.md) #002/#004/#005/#012.
 
-## Model
+## Model — loaded and run inside a Web Worker (decisions #012)
 
-- Package: `kokoro-js@1.2.1`, dynamically imported from jsdelivr on first use (`ensureModel()`), never at page load.
-- Weights: `onnx-community/Kokoro-82M-v1.0-ONNX` — ~80 MB at q8, ~326 MB at fp32. transformers.js caches them in the browser Cache API; first play downloads, later sessions are instant.
+- Package: `kokoro-js@1.2.1`, imported from jsdelivr **inside a module worker**, never on the main thread and never at page load. The worker is built from the inline `WORKER_SRC` string via a Blob URL (zero-build) and embeds its own copy of the ReadableStream shim (#011) — worker scopes need it too.
+- Main-thread API: `engineLoad(device, dtype, onProgress)` and `engineGenerate(text)` — a minimal id-keyed RPC (`rpc()`, `rpcPending`). Progress messages stream back mid-call; results resolve the promise. Generated audio crosses back as a **copied** `Float32Array` (transferring a WASM-heap view would detach the engine's memory).
+- `workerRestart(reason)` rejects all pending calls and terminates the worker. It runs on engine switch, worker `onerror`, and the WebGPU→WASM retry — termination is the only way to actually free the engine's WASM memory (it never shrinks). WASM inference blocks whichever thread runs it for tens of seconds per sentence; keeping that off the main thread is what stops iOS from killing the tab as unresponsive.
+- Weights: `onnx-community/Kokoro-82M-v1.0-ONNX` — ~80 MB at q8, ~326 MB at fp32. transformers.js caches them in the browser Cache API (secure contexts only — plain-http LAN re-downloads every visit); first play downloads, later sessions are instant.
 - `progress_callback` events drive the sidebar chip (`#model-chip`) with per-file percentages.
 
 ## Engine resolution (`resolvedEngine()`)
@@ -23,19 +25,22 @@ The loaded combination is memoized as `ttsKey = device|dtype`. Changing backend/
 
 ## Voices
 
-`FALLBACK_VOICES` (15 English ids) populates the selects before any model exists; after load, the list is rebuilt from `Object.keys(tts.voices)`. `settings.voice` is validated against the final list (reset to first entry if absent — this was a real bug fixed during the build session). Labels are derived from the id convention `[lang][sex]_name` (`af_heart` → "Heart · US ♀") via the `LANG` map; extend `LANG` if new language prefixes appear.
+`FALLBACK_VOICES` (15 English ids) populates the selects before any model exists; after load, the list is rebuilt from `voiceIds` (sent back by the worker's `load` op). `settings.voice` is validated against the final list (reset to first entry if absent — this was a real bug fixed during the build session). Labels are derived from the id convention `[lang][sex]_name` (`af_heart` → "Heart · US ♀") via the `LANG` map; extend `LANG` if new language prefixes appear.
 
 ## Synthesis
 
 ```js
 synth(text)  // ONE entry point for all inference
   └─ rides genChain (self-extending promise chain → ONNX calls never overlap)
-  └─ tts.generate(text, { voice: settings.voice, speed: +settings.speed })
-  └─ Float32Array → AudioContext.createBuffer(1, len, audio.sampling_rate)  // 24 kHz; ctx resamples
+  └─ for each seg of splitForSynth(text):          // SYNTH_CAP: 120 ch mobile, ∞ desktop
+       engineGenerate(seg)                          // worker RPC → tts.generate(...)
+  └─ stitch Float32Arrays → one AudioContext.createBuffer(1, total, sr)  // 24 kHz; ctx resamples
 ```
 
-- `prefetch(i)` — fire-and-forget synth for `i+1`/`i+2` ahead of the playhead; guards against double-queueing with `"pending:"+i` cache keys and drops the result if the cache tag (voice|speed) changed while it was in flight.
+- **Why the mobile cap (decisions #012):** peak inference memory scales with the audio length of a single generate — measured 241 MB heap after load vs 606 MB after one 331-char generate, and the WASM heap never shrinks. ≤120-char slices keep the phone near the post-load baseline. Slices cut at `", "` then any space (min 40 chars), same spirit as `chunkSentences`; sentence indices are untouched, so cache/highlight/position semantics don't change.
+- `prefetch(i)` — fire-and-forget synth ahead of the playhead (`i+1` everywhere, `i+2` desktop only); guards against double-queueing with `"pending:"+i` cache keys and drops the result if the cache tag (voice|speed) changed while it was in flight.
 - `cacheCheck()` runs at the top of every loop iteration: if `voice|speed` differs from the tag the cache was built with, the whole cache is cleared. This is how mid-playback settings changes apply "from the next sentence" without a restart.
+- `evictCache(i)` (same spot) keeps the replay cache a sliding window around the playhead — ±6 sentences on mobile, ±40 on desktop (~1 MB per 10 s of speech). Supersedes the "unbounded cache" gap noted in #005.
 
 ## Playback loop (simplified)
 
@@ -71,7 +76,7 @@ Mobile WebKit and Chrome also refuse to produce sound from an AudioContext that 
 
 ## Latency profile & known gaps
 
-- Time-to-first-audio on a cold sentence = one `tts.generate` call (typically well under real-time on WebGPU; WASM q8 is roughly real-time-ish on desktop). Prefetch hides subsequent gaps unless the user outruns it by seeking.
-- **Unbounded cache**: hours of listening accumulate `AudioBuffer`s (~2.8 MB/min at 24 kHz mono float32). Eviction policy is task #3 in the plan.
+- Time-to-first-audio on a cold sentence = one `tts.generate` call for the first slice (typically well under real-time on WebGPU; WASM is slow on phone-class hardware — the busy pulse covers it, and the mobile `SYNTH_CAP` shortens the first slice). Prefetch hides subsequent gaps unless the user outruns it by seeking. The main thread stays responsive throughout — inference lives in the worker.
+- **Cache** is a sliding window around the playhead (`evictCache`); re-tapping a sentence far outside it re-synthesizes.
 - **No word-level timing**: Kokoro gives no timestamps through this API path; highlighting is sentence-granular by design.
 - **Tab backgrounding / lock screen**: no Media Session API yet (plan task #4); background-tab timer throttling may also stall the JS loop between sentences — verify during the smoke test.

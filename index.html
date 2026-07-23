@@ -590,7 +590,93 @@ $("#page").addEventListener("click", e => {
    TTS ENGINE — kokoro-js, loaded on demand
    ================================================================= */
 const MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
-let KokoroTTS = null, tts = null, ttsKey = "", loadingModel = null;
+let ttsKey = "", loadingModel = null, voiceIds = null;
+
+/* All synthesis runs in a module worker: ONNX inference blocks its thread for
+   tens of seconds per sentence on WASM, and iOS kills tabs whose main thread
+   hangs. Terminating the worker is also the only way to actually release the
+   engine's WASM memory (it never shrinks). The worker needs the same
+   ReadableStream shim as the page — worker scopes lack it in WebKit too. */
+const WORKER_SRC = `
+"use strict";
+if (typeof ReadableStream !== "undefined" && !ReadableStream.prototype[Symbol.asyncIterator]) {
+  ReadableStream.prototype.values = ReadableStream.prototype.values || function (opts) {
+    const preventCancel = opts && opts.preventCancel;
+    const reader = this.getReader();
+    return {
+      next: function () {
+        return reader.read().then(
+          function (r) { if (r.done) reader.releaseLock(); return r; },
+          function (e) { reader.releaseLock(); throw e; }
+        );
+      },
+      return: function (value) {
+        const p = preventCancel ? Promise.resolve() : reader.cancel(value);
+        return p.then(function () { reader.releaseLock(); return { done: true, value: value }; });
+      },
+      [Symbol.asyncIterator]: function () { return this; },
+    };
+  };
+  ReadableStream.prototype[Symbol.asyncIterator] = ReadableStream.prototype.values;
+}
+let tts = null;
+self.onmessage = async (e) => {
+  const msg = e.data;
+  try {
+    if (msg.op === "load") {
+      const mod = await import("https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm");
+      tts = await mod.KokoroTTS.from_pretrained(msg.model, {
+        dtype: msg.dtype, device: msg.device,
+        progress_callback: (p) => self.postMessage({ id: msg.id, progress: {
+          status: p.status, file: p.file || "", loaded: p.loaded || 0, total: p.total || 0 } }),
+      });
+      self.postMessage({ id: msg.id, result: { voices: Object.keys(tts.voices || {}) } });
+    } else if (msg.op === "generate") {
+      const audio = await tts.generate(msg.text, { voice: msg.voice, speed: msg.speed });
+      const data = new Float32Array(audio.audio); // copy: never transfer a WASM-heap view
+      self.postMessage({ id: msg.id, result: { audio: data, sampling_rate: audio.sampling_rate } }, [data.buffer]);
+    }
+  } catch (err) {
+    self.postMessage({ id: msg.id, error: String((err && err.message) || err) });
+  }
+};
+`;
+
+let ttsWorker = null, rpcSeq = 0;
+const rpcPending = new Map();
+function workerStart(){
+  if(ttsWorker) return ttsWorker;
+  const url = URL.createObjectURL(new Blob([WORKER_SRC], { type:"text/javascript" }));
+  ttsWorker = new Worker(url, { type:"module" });
+  ttsWorker.onmessage = e => {
+    const { id, progress, result, error } = e.data;
+    const h = rpcPending.get(id);
+    if(!h) return;
+    if(progress){ h.onProgress?.(progress); return; }
+    rpcPending.delete(id);
+    error ? h.reject(new Error(error)) : h.resolve(result);
+  };
+  ttsWorker.onerror = ev => workerRestart(ev.message || "TTS worker crashed");
+  return ttsWorker;
+}
+function workerRestart(reason){
+  for(const h of rpcPending.values()) h.reject(new Error(reason || "engine restarted"));
+  rpcPending.clear();
+  ttsWorker?.terminate();
+  ttsWorker = null;
+  ttsKey = "";
+}
+function rpc(payload, onProgress){
+  return new Promise((resolve, reject) => {
+    const id = ++rpcSeq;
+    rpcPending.set(id, { resolve, reject, onProgress });
+    workerStart().postMessage({ ...payload, id });
+  });
+}
+const engineLoad = (device, dtype, onProgress) =>
+  rpc({ op:"load", model: MODEL_ID, device, dtype }, onProgress);
+const engineGenerate = (text) =>
+  rpc({ op:"generate", text, voice: settings.voice, speed: +settings.speed });
 
 /* iPadOS reports itself as MacIntel; the touch-point check catches it. */
 const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
@@ -619,24 +705,23 @@ function onModelProgress(p){
 async function ensureModel(){
   const { device, dtype } = resolvedEngine();
   const key = device + "|" + dtype;
-  if(tts && ttsKey === key) return tts;
+  if(ttsKey === key) return;
   if(loadingModel) return loadingModel;
   loadingModel = (async () => {
     modelStatus("loading", "Loading Kokoro-82M…");
-    if(!KokoroTTS) ({ KokoroTTS } = await import("https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm"));
     try{
-      tts = await KokoroTTS.from_pretrained(MODEL_ID, { dtype, device, progress_callback: onModelProgress });
-      ttsKey = key;
+      const r = await engineLoad(device, dtype, onModelProgress);
+      voiceIds = r.voices; ttsKey = key;
     }catch(err){
       if(device === "webgpu"){
         toast("WebGPU init failed — falling back to WASM.");
-        tts = await KokoroTTS.from_pretrained(MODEL_ID, { dtype:"q8", device:"wasm", progress_callback: onModelProgress });
-        ttsKey = "wasm|q8";
+        workerRestart("retrying on WASM");
+        const r = await engineLoad("wasm", "q8", onModelProgress);
+        voiceIds = r.voices; ttsKey = "wasm|q8";
       } else throw err;
     }
     populateVoices();
     modelStatus("ready", `Ready · ${ttsKey.replace("|", " · ")}`);
-    return tts;
   })().catch(err => { modelStatus("", "Model failed to load"); throw err; })
      .finally(() => { loadingModel = null; });
   return loadingModel;
@@ -653,7 +738,7 @@ function voiceLabel(id){
 }
 function populateVoices(){
   let ids = FALLBACK_VOICES;
-  if(tts?.voices) ids = Object.keys(tts.voices);
+  if(voiceIds?.length) ids = voiceIds;
   if(!ids.includes(settings.voice)) settings.voice = ids[0];
   for(const sel of [$("#voice-quick"), $("#voice-select")]){
     sel.innerHTML = "";
@@ -707,12 +792,43 @@ function cacheCheck(){
   const tag = settings.voice + "|" + settings.speed;
   if(tag !== cacheTag){ cache.clear(); cacheTag = tag; }
 }
+/* Keep the replay cache a sliding window around the playhead — AudioBuffers
+   are ~1 MB per 10 s of speech, which adds up fast on a phone. */
+function evictCache(i){
+  const KEEP = IS_MOBILE ? 6 : 40;
+  for(const k of cache.keys())
+    if(typeof k === "number" && Math.abs(k - i) > KEEP) cache.delete(k);
+}
+/* Peak inference memory scales with the audio length of a single generate:
+   measured on WebKit/WASM q8, a 204-char chunk grows the (never-shrinking)
+   WASM heap to 505 MB and a 331-char one to 606 MB — past what iOS gives a
+   tab. Mobile synthesizes in ≤120-char slices and stitches the audio. */
+const SYNTH_CAP = IS_MOBILE ? 120 : Infinity;
+function splitForSynth(text){
+  const parts = [];
+  let rest = text.trim();
+  while(rest.length > SYNTH_CAP){
+    let cut = rest.lastIndexOf(", ", SYNTH_CAP);
+    if(cut < 40) cut = rest.lastIndexOf(" ", SYNTH_CAP);
+    if(cut < 40) cut = SYNTH_CAP;
+    parts.push(rest.slice(0, cut + 1).trim());
+    rest = rest.slice(cut + 1).trim();
+  }
+  if(rest) parts.push(rest);
+  return parts;
+}
 function synth(text){
   const p = genChain.then(async () => {
-    const audio = await tts.generate(text, { voice: settings.voice, speed: +settings.speed });
-    const data = audio.audio instanceof Float32Array ? audio.audio : new Float32Array(audio.audio);
-    const buf = actx().createBuffer(1, data.length, audio.sampling_rate);
-    buf.getChannelData(0).set(data);
+    const pieces = [];
+    let sr = 24000, total = 0;
+    for(const seg of splitForSynth(text)){
+      const r = await engineGenerate(seg);
+      pieces.push(r.audio); sr = r.sampling_rate; total += r.audio.length;
+    }
+    const buf = actx().createBuffer(1, Math.max(total, 1), sr);
+    const ch = buf.getChannelData(0);
+    let off = 0;
+    for(const d of pieces){ ch.set(d, off); off += d.length; }
     return buf;
   });
   genChain = p.catch(()=>{});
@@ -763,17 +879,22 @@ async function loop(ep){
   while(ep === player.epoch && player.playing && player.curr < state.flat.length){
     const i = player.curr;
     cacheCheck();
+    evictCache(i);
     markActive(i, true); savePosition(i); updateTransport();
     let buf = cache.get(i);
     if(!buf){
       setBusy(true);
       try{ buf = await synth(state.flat[i].text); }
-      catch(err){ toast("Speech generation failed: " + err.message); stopAll(); return; }
+      catch(err){
+        if(ep !== player.epoch) return;   // stale loop: an engine restart rejected our synth
+        toast("Speech generation failed: " + err.message); stopAll(); return;
+      }
       if(ep !== player.epoch) return;
       cache.set(i, buf);
     }
     setBusy(false);
-    prefetch(i+1); prefetch(i+2);
+    prefetch(i+1);
+    if(!IS_MOBILE) prefetch(i+2);
     await playBuffer(buf);
     if(ep !== player.epoch) return;
     player.curr++;
@@ -899,8 +1020,11 @@ $("#device-select").value = settings.device;
 $("#dtype-select").value = settings.dtype;
 async function engineChanged(){
   saveSettings();
-  ttsKey = ""; cache.clear();
-  if(player.playing){ const i = player.curr; stopAll(); playFrom(i); }
+  const wasPlaying = player.playing, i = player.curr;
+  if(wasPlaying) stopAll();
+  cache.clear();
+  workerRestart("engine changed");   // terminating the worker frees the old engine's memory
+  if(wasPlaying) playFrom(i);
 }
 $("#device-select").addEventListener("change", e => { settings.device = e.target.value; engineChanged(); });
 $("#dtype-select").addEventListener("change", e => { settings.dtype = e.target.value; engineChanged(); });

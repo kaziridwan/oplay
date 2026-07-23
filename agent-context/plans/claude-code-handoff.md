@@ -16,11 +16,18 @@ Also added this session (user request): **paste-Markdown intake** — `#paste-mo
 
 Still needed on a physical phone: mute-switch + lock-screen behavior, real inference speed on phone silicon, and the file-based formats (txt/epub/pdf) which no runtime test has exercised yet. Note for LAN-http testing: the model re-downloads every visit (Cache API needs a secure context) and transformers.js logs "Unable to open cache" — expected, gone on https/localhost.
 
+**Update 2026-07-23 (fourth session):** user confirmed audio plays on mobile, but "the tab crashes after a second." Root-caused with a `WebAssembly.Memory` growth probe on real WebKit and fixed (decisions #012, [tts-pipeline.md](../wiki/tts-pipeline.md)):
+
+- **Measured:** WASM heap 241 MB after q8 load → 505 MB after one 204-char generate → 606 MB after a 331-char one — it never shrinks, and iOS jetsams the tab. Also: inference blocked the main thread 24–112 s per sentence (iOS's other tab-killer; UI frozen).
+- **Fixed by:** (a) kokoro-js now loads and runs inside a **module Web Worker** (inline `WORKER_SRC` → Blob URL; id-keyed RPC; worker embeds its own #011 stream shim); (b) mobile synthesizes in ≤120-char slices stitched into one `AudioBuffer` (`SYNTH_CAP`/`splitForSynth` — sentence indices untouched); (c) prefetch depth 1 on mobile, replay cache is a ±6/±40 sliding window (`evictCache` — this closes former task 3); (d) `workerRestart()` on engine change/error actually frees engine memory.
+- **Verified on the WebKit iPhone profile:** audio at the destination, main-thread max stall ~0.4 s (was 24–112 s per sentence), pause/resume/reload-persistence all pass, including playback started from a long (>120-char) sentence through the stitched path.
+- **Consequence for the desktop smoke test:** the engine is now worker-based — when testing desktop WebGPU, confirm WebGPU works *from the worker* (it should; Chrome supports WebGPU in workers) and that the webgpu→wasm fallback toast still fires where it doesn't.
+
 ## Immediate next tasks
 
 1. **Live smoke test (desktop + remaining formats).** Partially done: Markdown import (via paste), tap-to-play, synthesis, playback, and reload-persistence are verified on mobile WebKit + the phonemizer path on Chromium (see update above). Remaining: open in desktop Chrome and verify the WebGPU/fp32 path, file-picker imports of one file of each format (txt, md, epub, pdf), voice/speed changes mid-listen, and engine switch (WebGPU↔WASM) reloading the model and resuming. Likely breakage points: pdf.js worker/module wiring and EPUB path resolution on real books (kokoro-js 1.2.1 API shape is now runtime-confirmed: `RawAudio.audio`/`sampling_rate` and `tts.voices` behave as coded).
 2. **Fix what the smoke test surfaces.** Keep fixes inside the existing module sections; preserve the epoch-check-after-every-await pattern ([tts-pipeline.md](../wiki/tts-pipeline.md)).
-3. **Bound the audio cache.** Evict `AudioBuffer`s more than ~10 sentences behind the playhead (keep everything ahead). See decisions #005 and the memory numbers in [tts-pipeline.md](../wiki/tts-pipeline.md).
+3. ~~**Bound the audio cache.**~~ Done in the fourth session: `evictCache()` keeps a ±6 (mobile) / ±40 (desktop) window around the playhead (decisions #012).
 4. **Media Session API.** Register play/pause/prev/next handlers + metadata (doc title as track, "Oplay" as artist) so lock-screen/hardware keys work. While there, check whether background-tab throttling stalls the sentence loop and mitigate if so.
 5. **Deploy to GitHub Pages.** The user's standard pattern for tools like this — a repo with `index.html` at root is sufficient.
 

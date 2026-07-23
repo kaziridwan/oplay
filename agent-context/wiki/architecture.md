@@ -10,8 +10,8 @@ Everything lives in `index.html`: `<style>` (design system), `<body>` (static sh
 | Settings | defaults + persistence in the `kv` store | `settings`, `saveSettings()` |
 | Parsing | file/pasted text → `{sections}` normalized structure | `importFile()`, `addDoc()`, `newId()`, `parsePlain/Markdown/Pdf/Epub`, `mdToSections()`, `chunkSentences()`, `blocksFromDom()` |
 | Rendering | library sidebar + reader page | `renderLibrary()`, `openDoc()`, `showHero()`, `removeDoc()` |
-| TTS engine | lazy model load, engine resolution, voices | `ensureModel()`, `resolvedEngine()`, `populateVoices()`, `modelStatus()` |
-| Player | sentence queue, prefetch, playback, position | `player`, `playFrom()`, `loop()`, `synth()`, `prefetch()`, `togglePlay()`, `step()`, `markActive()`, `savePosition()` |
+| TTS engine | kokoro-js in a module worker (Blob URL), RPC, engine resolution, voices | `WORKER_SRC`, `rpc()`, `engineLoad()`, `engineGenerate()`, `workerRestart()`, `ensureModel()`, `resolvedEngine()`, `populateVoices()`, `modelStatus()` |
+| Player | sentence queue, prefetch, playback, position | `player`, `playFrom()`, `loop()`, `synth()`, `splitForSynth()`, `prefetch()`, `evictCache()`, `togglePlay()`, `step()`, `markActive()`, `savePosition()` |
 | UI wiring | transport, settings drawer, keyboard, drag-drop, file input | event listeners only — no logic beyond dispatch |
 | Init | restore settings/library, open most recent doc | bottom of the module |
 
@@ -49,7 +49,7 @@ tap sentence ─────────────► playFrom(i) ──► en
 Two primitives keep the async code safe; both are essential:
 
 1. **`player.epoch`** — a monotonically increasing integer. Every seek/stop bumps it; `loop()` and `playFrom()` re-check `ep === player.epoch` after **every** `await`. A stale loop silently returns. If you add any new `await` inside the playback path, add the epoch check after it.
-2. **`genChain`** — a self-extending promise chain that serializes all `tts.generate()` calls (the ONNX session is single-flight). `prefetch()` rides the same chain, so lookahead never races the foreground synthesis. The chain swallows its own rejections (`genChain = p.catch(()=>{})`) so one failure doesn't poison it.
+2. **`genChain`** — a self-extending promise chain that serializes all synthesis (the ONNX session in the worker is single-flight). `prefetch()` rides the same chain, so lookahead never races the foreground synthesis. The chain swallows its own rejections (`genChain = p.catch(()=>{})`) so one failure doesn't poison it. Inference itself runs in the TTS worker (decisions #012) — the main thread only awaits RPC promises, so the UI stays live during synthesis.
 
 Pause is a third, orthogonal mechanism: `AudioContext.suspend()` freezes output without touching epoch or the chain (decisions #004).
 
