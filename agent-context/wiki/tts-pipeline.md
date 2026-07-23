@@ -38,9 +38,10 @@ synth(text)  // ONE entry point for all inference
 ```
 
 - **Why the mobile cap (decisions #012):** peak inference memory scales with the audio length of a single generate — measured 241 MB heap after load vs 606 MB after one 331-char generate, and the WASM heap never shrinks. ≤120-char slices keep the phone near the post-load baseline. Slices cut at `", "` then any space (min 40 chars), same spirit as `chunkSentences`; sentence indices are untouched, so cache/highlight/position semantics don't change.
-- `prefetch(i)` — fire-and-forget synth ahead of the playhead (`i+1` everywhere, `i+2` desktop only); guards against double-queueing with `"pending:"+i` cache keys and drops the result if the cache tag (voice|speed) changed while it was in flight.
+- **Streaming buffer (decisions #013):** `maintainBuffer()` — called when each sentence starts playing and after every prefetch completes — keeps synthesizing the next contiguous uncached sentence until `bufferTarget()` seconds of audio are cached ahead of the playhead (one background synth in flight at a time, so a seek only ever waits behind one inference). `prefetch(i)` is the single-sentence primitive under it: `"pending:"+i` markers stop double-queueing, and results are dropped if the cache tag (voice|speed) changed in flight.
+- **Stall calibrator:** a cache miss in `loop()` during *continuous* playback (`player.contiguous`; fresh taps/seeks don't count) is an audible pause — `calibrateBuffer(stall)` then grows the persisted target by 1.5× the stall (or trims 5% for stalls <0.3 s), clamped to [10 s mobile / 4 s desktop, 90 s]. It runs **only** on detected pauses. Target lives in `settings.bufferAhead` (0 = auto: 25 s mobile / 8 s desktop) with an "Audio buffer" slider + live buffered readout in the settings drawer.
 - `cacheCheck()` runs at the top of every loop iteration: if `voice|speed` differs from the tag the cache was built with, the whole cache is cleared. This is how mid-playback settings changes apply "from the next sentence" without a restart.
-- `evictCache(i)` (same spot) keeps the replay cache a sliding window around the playhead — ±6 sentences on mobile, ±40 on desktop (~1 MB per 10 s of speech). Supersedes the "unbounded cache" gap noted in #005.
+- `evictCache(i)` (same spot) keeps the replay cache a window around the playhead — 6 behind / 60 ahead on mobile, 40/90 desktop (~1 MB per 10 s of speech). The ahead side must stay larger than any reachable buffer target. Supersedes the "unbounded cache" gap noted in #005.
 
 ## Playback loop (simplified)
 

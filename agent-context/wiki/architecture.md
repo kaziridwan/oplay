@@ -11,7 +11,7 @@ Everything lives in `index.html`: `<style>` (design system), `<body>` (static sh
 | Parsing | file/pasted text → `{sections}` normalized structure | `importFile()`, `addDoc()`, `newId()`, `parsePlain/Markdown/Pdf/Epub`, `mdToSections()`, `chunkSentences()`, `blocksFromDom()` |
 | Rendering | library sidebar + reader page | `renderLibrary()`, `openDoc()`, `showHero()`, `removeDoc()` |
 | TTS engine | kokoro-js in a module worker (Blob URL), RPC, engine resolution, voices | `WORKER_SRC`, `rpc()`, `engineLoad()`, `engineGenerate()`, `workerRestart()`, `ensureModel()`, `resolvedEngine()`, `populateVoices()`, `modelStatus()` |
-| Player | sentence queue, prefetch, playback, position | `player`, `playFrom()`, `loop()`, `synth()`, `splitForSynth()`, `prefetch()`, `evictCache()`, `togglePlay()`, `step()`, `markActive()`, `savePosition()` |
+| Player | sentence queue, streaming buffer, playback, position | `player`, `playFrom()`, `loop()`, `synth()`, `splitForSynth()`, `prefetch()`, `maintainBuffer()`, `calibrateBuffer()`, `bufferTarget()`, `evictCache()`, `togglePlay()`, `step()`, `markActive()`, `savePosition()` |
 | UI wiring | transport, settings drawer, keyboard, drag-drop, file input | event listeners only — no logic beyond dispatch |
 | Init | restore settings/library, open most recent doc | bottom of the module |
 
@@ -65,7 +65,7 @@ The active sentence gets `.s.active` (brass wash, `box-decoration-break: clone` 
 - **Topbar**: doc title + settings gear.
 - **Reader** `#reader`: hero empty-state or `#page`; bottom padding clears the transport.
 - **Transport** `#transport`: prev / play-pause / next, mono sentence counter, quick voice + speed. `.busy` pulses the play button while synthesis is blocking playback.
-- **Settings drawer** `#settings` + `#scrim`: voice, speed (mirrored with transport controls via `setVoice()/setSpeed()`), backend/precision selects, "Load model now", auto-scroll toggle, shortcut list.
+- **Settings drawer** `#settings` + `#scrim`: voice, speed (mirrored with transport controls via `setVoice()/setSpeed()`), backend/precision selects, "Load model now", the Streaming group ("Audio buffer" slider `#buffer-ahead` + live `#buffer-live` readout, synced by `syncBufferUI()/syncBufferLive()`), auto-scroll toggle, shortcut list.
 - **Paste modal** `#paste-modal` + `#scrim`: centered dialog (title input + Markdown textarea + "Add to library"), opened via the sidebar "Paste" button (`#btn-paste`, closes the drawer first) or the hero "paste Markdown" link (`#hero-paste`); `openPaste(bool)` mirrors the drawer open/close pattern and a scrim tap closes it.
 - **Global**: `#toast`, full-window `#dropzone`, hidden `#file-input`.
 

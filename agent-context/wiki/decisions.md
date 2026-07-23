@@ -2,6 +2,14 @@
 
 ADR-style log. Newest at the top. Each entry should let a future agent understand *why* without re-deriving it. All entries below date from the initial build session (2026-07-23).
 
+## 013. Adaptive streaming buffer with stall-triggered calibration
+
+- **Status:** accepted (2026-07-23, user request after #012: phone playback pauses between sentences when synthesis runs slower than real time)
+- **Context:** #012 dropped mobile prefetch to 1 sentence ahead. On phone-class WASM, synthesis is often slower than real time, so each sentence boundary could stall while the next one finished generating. A fixed larger prefetch count is the wrong unit — sentences vary from 2 s to 20 s of audio, and the right lead depends on the device's actual synthesis speed, which we can't know up front.
+- **Decision:** a seconds-based lead buffer. (a) `maintainBuffer()` keeps synthesizing the next contiguous uncached sentence (one in flight, refilled on completion) until `bufferTarget()` seconds of audio sit cached ahead of the playhead — it runs from the moment playback starts, so the early sentences fill while the first one plays, and continues in the background (also while paused). (b) `calibrateBuffer(stallSecs)` runs **only** when a pause is actually detected (cache miss mid-continuous playback; a fresh tap/seek never counts — `player.contiguous` gates it): a real stall grows the target by `1.5 × stall`, a negligible one (<0.3 s) trims it 5%; clamped to [floor, 90]. (c) Floor is 10 s on mobile, 4 s desktop — the "healthy size" guarantee. (d) The target persists as `settings.bufferAhead` (0 = auto default 25 s mobile / 8 s desktop) and surfaces in the settings drawer as an "Audio buffer" slider with a live "Buffered N s ahead" readout. (e) `evictCache`'s ahead-window was widened (60/90 sentences) so eviction can never fight the buffer.
+- **Rationale:** seconds are the unit the ear cares about; calibrating only on detected stalls means devices that keep up never over-buffer, while slow devices converge on a target that actually covers their deficit. Persisting it means the second session starts with the right lead instead of re-learning. The visible slider doubles as a diagnostic for real-device tuning.
+- **Alternatives considered:** deeper fixed prefetch counts (wrong unit, see above); measuring synthesis-speed ratio continuously and pre-computing the target (violates the "only on detected pause" requirement and reacts to noise); delaying playback start until the buffer fills (worse time-to-first-audio, which is a core goal).
+
 ## 012. TTS in a worker + mobile inference caps — fix for "tab crashes a second after audio starts"
 
 - **Status:** accepted (2026-07-23, follow-up mobile report after #011: audio finally plays, then the tab dies ~1 s in)
