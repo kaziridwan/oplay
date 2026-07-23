@@ -2,6 +2,14 @@
 
 ADR-style log. Newest at the top. Each entry should let a future agent understand *why* without re-deriving it. All entries below date from the initial build session (2026-07-23).
 
+## 009. Mobile audio: gesture unlock + playback audio session; auto engine avoids WebGPU on mobile
+
+- **Status:** accepted (2026-07-23, mobile bug report: no audio on iPhone in any browser)
+- **Context:** the AudioContext was created lazily inside `synth()`/`playBuffer()` — long after the tap, past async model loading and inference. iOS (all browsers are WebKit) permanently mutes a context that wasn't created/resumed synchronously inside a user gesture; Android Chrome has the same autoplay rule. Additionally, iOS treats Web Audio as "ambient" (silenced by the mute switch) and uses a nonstandard `"interrupted"` context state that `state === "suspended"` checks never match. Separately, on newer iOS `navigator.gpu` exists, so `device:"auto"` picked WebGPU→fp32 (~326 MB), which memory-kills a phone tab.
+- **Decision:** (a) `unlockAudio()` — creates the context, calls `resume()`, and plays a 1-sample silent buffer — runs synchronously at the top of `playFrom()` and in the resume branch of `togglePlay()`, i.e. inside every gesture that starts sound. (b) `navigator.audioSession.type = "playback"` (Safari 16.4+, feature-detected) so the mute switch doesn't silence playback. (c) All resume checks are `state !== "running"` (via `resumeCtx()`), catching iOS's `"interrupted"`; a `visibilitychange` handler re-resumes when the tab returns mid-playback. (d) `resolvedEngine()` auto mode picks WASM/q8 whenever `IS_MOBILE` (UA test + the iPadOS `MacIntel`+touch case), regardless of `navigator.gpu`; explicit user override still wins.
+- **Rationale:** `playFrom` is async but its top runs synchronously in the event handler, so unlocking there covers sentence taps, transport, and steps without touching each listener. The silent-buffer trick covers older WebKit where `resume()` alone isn't a reliable unlock.
+- **Alternatives considered:** unlock on first `touchstart` anywhere (rejected: fires before any intent to play, and some WebKit versions re-lock an idle context); a hidden looping `<audio>` element to force the playback session (rejected: the Audio Session API is the standard path and degrades gracefully where absent).
+
 ## 008. "Oplay" as project name
 
 - **Status:** finalized

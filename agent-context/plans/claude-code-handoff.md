@@ -4,6 +4,8 @@
 
 `index.html` (bundle root) is a complete first implementation of Oplay: library + reader UI, four format parsers, Kokoro TTS pipeline with sentence streaming/prefetch, per-document position persistence, and the full settings surface. It was written and statically checked (Node syntax check, DOM id cross-reference, tag balance) in one chat session on 2026-07-23 but has **never run in a browser**. Assume runtime bugs exist; the job now is to make it real.
 
+**Update 2026-07-23 (later session):** a mobile bug report ("no audio on iPhone in any browser") was fixed before the desktop smoke test happened: gesture-synchronous `unlockAudio()`, `navigator.audioSession.type = "playback"`, `state !== "running"` resume checks + `visibilitychange` re-resume, and auto engine now avoids WebGPU on mobile (decisions #009, [tts-pipeline.md](../wiki/tts-pipeline.md) → "Mobile / iOS audio"). Statically checked only — **the smoke test below should now include an iPhone/Android pass**: tap-to-play with the mute switch on, pause → lock screen → resume, and confirm auto resolves to WASM/q8 on the phone.
+
 ## Immediate next tasks
 
 1. **Live smoke test.** Serve locally (`npx serve .`), open in Chrome. Done when: import one file of each format (txt, md, epub, pdf) → tap-to-play works → position survives a reload → voice/speed changes apply mid-listen → engine switch (WebGPU↔WASM) reloads the model and resumes. Watch the console; the most likely breakage points are pdf.js worker/module wiring, kokoro-js 1.2.1 API drift (`tts.voices` shape, `RawAudio` fields `audio`/`sampling_rate`), and EPUB path resolution on real books.

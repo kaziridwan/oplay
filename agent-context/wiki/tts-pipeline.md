@@ -12,8 +12,10 @@ From tap to sound: model loading, engine selection, the synthesis queue, and pla
 
 | setting | resolves to |
 |---|---|
-| `device: "auto"` | `webgpu` if `navigator.gpu` exists, else `wasm` |
+| `device: "auto"` | `webgpu` if `navigator.gpu` exists **and not mobile** (`IS_MOBILE`: Android/iPhone/iPad UA, or iPadOS masquerading as `MacIntel` with touch), else `wasm` |
 | `dtype: "auto"` | `fp32` on webgpu, `q8` on wasm |
+
+Auto never picks webgpu on mobile because it implies the fp32 (~326 MB) weights, which get a phone tab memory-killed even where `navigator.gpu` exists (decisions #009). An explicit device/dtype setting always wins.
 
 The loaded combination is memoized as `ttsKey = device|dtype`. Changing backend/precision in settings clears `ttsKey` and the audio cache; if playback was live, it restarts from the current sentence with the new engine (`engineChanged()`).
 
@@ -38,7 +40,7 @@ synth(text)  // ONE entry point for all inference
 ## Playback loop (simplified)
 
 ```
-playFrom(i): epoch++ ; stop current source ; playing=true ; curr=i ; await ensureModel() ; loop(ep)
+playFrom(i): epoch++ ; stop current source ; unlockAudio() ; playing=true ; curr=i ; await ensureModel() ; loop(ep)
 loop(ep):
   while ep is current and playing and curr < flat.length:
     cacheCheck(); markActive(curr); savePosition(curr)
@@ -49,6 +51,14 @@ loop(ep):
 ```
 
 Every `await` is followed by an `ep !== player.epoch → return` check. **Preserve this pattern in any modification.**
+
+## Mobile / iOS audio (decisions #009)
+
+Mobile WebKit and Chrome refuse to produce sound from an AudioContext that wasn't created/resumed synchronously inside a user gesture. Three mechanisms handle this:
+
+- `unlockAudio()` — creates the context, `resume()`s it, and plays a 1-sample silent buffer. Called at the top of `playFrom()` (which runs synchronously inside the tap until its first `await`) and in `togglePlay()`'s resume branch. Every gesture that starts sound passes through one of these. **Don't move the `unlockAudio()` call below an `await`.**
+- `navigator.audioSession.type = "playback"` (feature-detected, Safari 16.4+) — without it, iOS treats Web Audio as ambient and the hardware mute switch silences the app.
+- iOS reports `"interrupted"` (not `"suspended"`) after calls/backgrounding, so every resume check goes through `resumeCtx()` which tests `state !== "running"`; a `visibilitychange` listener re-resumes when the tab becomes visible mid-playback.
 
 ## Pause / stop / step
 

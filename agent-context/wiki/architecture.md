@@ -61,7 +61,7 @@ The active sentence gets `.s.active` (brass wash, `box-decoration-break: clone` 
 
 ## UI surfaces
 
-- **Sidebar** `#sidebar`: brand, library cards (`renderLibrary()`), model status chip (`#model-chip`) with download progress. Becomes an off-canvas drawer ≤ 880 px.
+- **Sidebar** `#sidebar`: brand, library cards (`renderLibrary()`), model status chip (`#model-chip`) with download progress. Becomes an off-canvas drawer ≤ 880 px; `openSidebar(bool)` toggles it together with `#scrim`, and it closes via the ✕ button (`#btn-close-sidebar`, drawer-only), a scrim tap, or opening a document.
 - **Topbar**: doc title + settings gear.
 - **Reader** `#reader`: hero empty-state or `#page`; bottom padding clears the transport.
 - **Transport** `#transport`: prev / play-pause / next, mono sentence counter, quick voice + speed. `.busy` pulses the play button while synthesis is blocking playback.

@@ -65,6 +65,7 @@ select,input[type=range]{font-family:inherit;color:inherit}
 #main{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0}
 #topbar{display:flex;align-items:center;gap:12px;padding:14px 24px;border-bottom:1px solid var(--line-soft);min-height:56px}
 #menu-btn{display:none;font-size:18px;color:var(--muted);padding:4px 8px}
+#btn-close-sidebar{display:none;margin-left:auto;align-self:center}
 #doc-title{font-family:var(--serif);font-size:21px;font-weight:400;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
 #doc-title em{color:var(--faint);font-style:italic}
 .icon-btn{color:var(--muted);padding:7px 10px;border-radius:7px;font-size:15px;transition:background .15s,color .15s}
@@ -151,6 +152,7 @@ input[type=range]{accent-color:var(--brass);width:110px}
   #sidebar{position:fixed;inset:0 auto 0 0;width:min(300px,86vw);z-index:22;transform:translateX(-102%);transition:transform .22s ease}
   #sidebar.open{transform:none}
   #menu-btn{display:block}
+  #btn-close-sidebar{display:block}
   #reader{padding-left:20px;padding-right:20px}
   .page{font-size:17px}
   #transport{gap:8px;padding:0 12px}
@@ -161,7 +163,7 @@ input[type=range]{accent-color:var(--brass);width:110px}
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="brand"><h1>Oplay</h1><span>Kokoro · on-device</span></div>
+    <div class="brand"><h1>Oplay</h1><span>Kokoro · on-device</span><button class="icon-btn" id="btn-close-sidebar" aria-label="Close library">✕</button></div>
     <div class="lib-head">
       <h2>Library</h2>
       <button class="btn-add" id="btn-add">+ Add file</button>
@@ -439,7 +441,7 @@ function renderLibrary(){
     card.addEventListener("click", e => {
       if(e.target.closest(".doc-del")){ removeDoc(d); return; }
       openDoc(d);
-      if(innerWidth <= 880) $("#sidebar").classList.remove("open");
+      if(innerWidth <= 880) openSidebar(false);
     });
     nav.appendChild(card);
   }
@@ -521,8 +523,14 @@ $("#page").addEventListener("click", e => {
 const MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
 let KokoroTTS = null, tts = null, ttsKey = "", loadingModel = null;
 
+/* iPadOS reports itself as MacIntel; the touch-point check catches it. */
+const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
 function resolvedEngine(){
-  const device = settings.device === "auto" ? (navigator.gpu ? "webgpu" : "wasm") : settings.device;
+  /* auto avoids webgpu on mobile: it implies the fp32 (~326 MB) model, which
+     gets the tab memory-killed on phones even where navigator.gpu exists */
+  const device = settings.device === "auto" ? (navigator.gpu && !IS_MOBILE ? "webgpu" : "wasm") : settings.device;
   const dtype  = settings.dtype  === "auto" ? (device === "webgpu" ? "fp32" : "q8") : settings.dtype;
   return { device, dtype };
 }
@@ -595,6 +603,32 @@ function populateVoices(){
 let audioCtx = null;
 const actx = ()=> audioCtx ??= new (window.AudioContext || window.webkitAudioContext)();
 
+/* iOS routes Web Audio as "ambient" by default, so the mute switch silences it;
+   declaring a playback session (Safari 16.4+) exempts us like a media app. */
+try{ if("audioSession" in navigator) navigator.audioSession.type = "playback"; }catch{}
+
+/* iOS/Android keep a context muted unless it is created and resumed synchronously
+   inside a user gesture; iOS also flips to "interrupted" (not "suspended") on
+   calls/backgrounding, so all resume checks test !== "running". */
+let audioUnlocked = false;
+function unlockAudio(){
+  const ctx = actx();
+  if(ctx.state !== "running") ctx.resume();
+  if(!audioUnlocked){
+    try{
+      const src = ctx.createBufferSource();
+      src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+      src.connect(ctx.destination);
+      src.start(0);
+      audioUnlocked = true;
+    }catch{}
+  }
+}
+const resumeCtx = ()=>{ if(audioCtx && audioCtx.state !== "running") audioCtx.resume(); };
+document.addEventListener("visibilitychange", ()=>{
+  if(!document.hidden && player.playing && !player.paused) resumeCtx();
+});
+
 const player = { epoch:0, playing:false, paused:false, curr:-1, source:null };
 const cache = new Map();            // sentence index -> AudioBuffer
 let cacheTag = "";                  // voice|speed the cache was built with
@@ -631,7 +665,7 @@ function playBuffer(buf){
     src.connect(actx().destination);
     src.onended = res;
     player.source = src;
-    actx().resume();
+    resumeCtx();
     src.start();
   });
 }
@@ -640,7 +674,7 @@ function stopAll(){
   player.epoch++;
   player.playing = false; player.paused = false;
   stopSource();
-  if(audioCtx?.state === "suspended") audioCtx.resume();
+  resumeCtx();
   updateTransport();
 }
 
@@ -649,7 +683,7 @@ async function playFrom(i){
   i = Math.max(0, Math.min(i, state.flat.length - 1));
   const ep = ++player.epoch;
   stopSource();
-  if(audioCtx?.state === "suspended") audioCtx.resume();
+  unlockAudio();   // runs synchronously inside the tap that started playback
   player.playing = true; player.paused = false; player.curr = i;
   markActive(i, true); savePosition(i); updateTransport();
   try{ await ensureModel(); }catch(err){ toast("Couldn’t load the model: " + err.message); stopAll(); return; }
@@ -686,7 +720,7 @@ function togglePlay(){
   if(player.playing && !player.paused){
     audioCtx?.suspend(); player.paused = true; updateTransport();
   } else if(player.playing && player.paused){
-    audioCtx?.resume(); player.paused = false; updateTransport();
+    unlockAudio(); player.paused = false; updateTransport();
   } else {
     playFrom(player.curr >= 0 ? player.curr : 0);
   }
@@ -759,8 +793,10 @@ $("#speed2").addEventListener("input", e => setSpeed(e.target.value));
 const openSettings = o => { $("#settings").classList.toggle("open", o); $("#scrim").classList.toggle("open", o); };
 $("#btn-settings").addEventListener("click", ()=>openSettings(true));
 $("#btn-close-settings").addEventListener("click", ()=>openSettings(false));
-$("#scrim").addEventListener("click", ()=>{ openSettings(false); $("#sidebar").classList.remove("open"); });
-$("#menu-btn").addEventListener("click", ()=>$("#sidebar").classList.add("open"));
+const openSidebar = o => { $("#sidebar").classList.toggle("open", o); $("#scrim").classList.toggle("open", o); };
+$("#scrim").addEventListener("click", ()=>{ openSettings(false); openSidebar(false); });
+$("#menu-btn").addEventListener("click", ()=>openSidebar(true));
+$("#btn-close-sidebar").addEventListener("click", ()=>openSidebar(false));
 
 $("#device-select").value = settings.device;
 $("#dtype-select").value = settings.dtype;
@@ -806,7 +842,7 @@ populateVoices();
 state.docs = ((await idbAll("docs")) || []).sort((a,b)=>b.lastOpenedAt - a.lastOpenedAt);
 renderLibrary();
 if(state.docs[0]) openDoc(state.docs[0]);
-modelStatus("", navigator.gpu ? "Model not loaded · WebGPU available" : "Model not loaded · WASM");
+modelStatus("", resolvedEngine().device === "webgpu" ? "Model not loaded · WebGPU available" : "Model not loaded · WASM");
 
 </script>
 </body>
