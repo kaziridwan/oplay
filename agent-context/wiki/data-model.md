@@ -51,8 +51,21 @@ Single key **`"settings"`**:
   bufferAhead: 0,           // streaming buffer target in seconds; 0 = auto (25 mobile / 8 desktop).
                             // Written by the slider AND by the stall calibrator (decisions #013),
                             // so unlike device/dtype this "auto" does get replaced once calibrated.
+  modelCache: true,         // persist model downloads in the oplay-model-cache db (decisions #014/#015)
+  keepAllModels: false,     // keep every precision variant vs prune to the one in use (#015)
 }
 ```
+
+## The `oplay-model-cache` database (separate db, decisions #014/#015)
+
+Version 2, written by the TTS worker's fetch wrap, managed from the page (same origin, shared):
+
+| store | key | value |
+|---|---|---|
+| `files` | Hugging Face resolve URL | response body as **ArrayBuffer** (WebKit can't store Blobs from a worker) |
+| `meta`  | same URL | `byteLength` — lets the settings-drawer list show sizes without loading bodies |
+
+Kept separate from the `oplay` db so clearing models never risks documents, and because the worker holding a connection must not block the main db's version upgrades.
 
 Defaults live in `DEFAULTS`; load is `Object.assign({}, DEFAULTS, stored)`, so adding a new setting only requires a new default. `"auto"` resolution happens at model-load time in `resolvedEngine()` (see [tts-pipeline.md](tts-pipeline.md)) and is **not** written back — the stored value stays `"auto"`.
 

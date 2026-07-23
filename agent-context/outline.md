@@ -41,7 +41,7 @@ Full rationale in [wiki/decisions.md](wiki/decisions.md). Headlines:
 ## Open questions
 
 - **Memory growth:** the per-sentence `AudioBuffer` cache is unbounded within a session (~30–60 s of listening ≈ a few MB; hours ≈ hundreds of MB). Needs an eviction policy (e.g., drop buffers > N behind the playhead).
-- **Physical-device behavior:** the WebKit-engine pass covers the engine, but mute-switch routing (`navigator.audioSession`), lock-screen/backgrounding, thermal/memory limits, and real WASM inference speed on phone silicon still need a hands-on iPhone/Android check. Note: over plain-http LAN the model re-downloads every visit (Cache API needs a secure context) — deploy target (GitHub Pages, https) won't have this issue.
+- **Physical-device behavior:** the WebKit-engine pass covers the engine, but mute-switch routing (`navigator.audioSession`), lock-screen/backgrounding, thermal/memory limits, and real WASM inference speed on phone silicon still need a hands-on iPhone/Android check. (Model persistence on plain-http LAN is handled — IndexedDB fallback cache, decisions #014.)
 - **PDF paragraphing:** each page is currently one paragraph blob; real paragraph detection (line-gap heuristics) would read better.
 
 ## Next steps

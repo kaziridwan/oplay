@@ -25,7 +25,7 @@ No build. Serve statically and open in a Chromium-based browser (WebGPU) or any 
 npx serve .        # or: python3 -m http.server
 ```
 
-`file://` mostly works in Chrome but a local HTTP server is the supported path. No COOP/COEP headers required. The model (~80 MB q8 / ~326 MB fp32) downloads on first play and is cached by the browser (transformers.js uses the Cache API).
+`file://` mostly works in Chrome but a local HTTP server is the supported path. No COOP/COEP headers required. The model (~80 MB q8 / ~326 MB fp32) downloads on first play and persists: Cache API on secure origins, an IndexedDB fallback (`oplay-model-cache`) on insecure ones like `http://<LAN-IP>` phone testing (see [decisions.md #014](agent-context/wiki/decisions.md)).
 
 ## Layout
 

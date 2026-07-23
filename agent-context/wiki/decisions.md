@@ -2,6 +2,22 @@
 
 ADR-style log. Newest at the top. Each entry should let a future agent understand *why* without re-deriving it. All entries below date from the initial build session (2026-07-23).
 
+## 015. Model-storage controls: cache toggle, keep-all-precisions, per-model delete, clear-all
+
+- **Status:** accepted (2026-07-23, user request)
+- **Context:** #014's cache was invisible and only active on insecure origins. The user wanted control: turn caching off, keep *multiple* precision variants so switching q8↔fp32↔q4 never re-downloads, see what's stored, delete items individually, and clear everything.
+- **Decision:** (a) The worker's IDB fetch-cache now runs on **all** origins and is the single cache — the worker sets `env.useBrowserCache = false` on the transformers.js instance (imported by its resolved URL; if the CDN ever re-resolves the version this degrades to harmless double-caching). (b) The db gained a `meta` store (v2: `files` url→ArrayBuffer, `meta` url→byteLength) so the page can list contents without materializing model bytes. (c) Two persisted settings: `modelCache` (default on) — off makes the worker wrap a pure passthrough (neither serves nor stores; live-toggled via a fire-and-forget `op:"config"` message); `keepAllModels` (default off) — off means after each successful load `pruneOtherModels()` deletes the `.onnx` files of every precision except the one in `ttsKey` (config/tokenizer/voices are shared across precisions and always kept); on means nothing is ever pruned, so switching back to an earlier precision is a pure IDB hit. (d) Settings drawer "Model storage" group: both toggles, a grouped list (one row per precision variant labeled `Kokoro-82M · <dtype>` via the `DTYPE_FILE` map, one per voice, one aggregate "Config & tokenizer" row) each with a ✕, and a confirm-guarded "Clear all downloaded models" button.
+- **Rationale:** page and worker share the same-origin IDB, so all management (list/delete/clear/prune) lives on the main thread with no RPC; the worker only reads/writes during loads. The `meta` store exists because `getAll()` on `files` would materialize hundreds of MB just to display sizes.
+- **Caveats:** deleting the precision currently in memory doesn't unload it — it only forces a re-download on the next cold load. `DTYPE_FILE` maps the four dtypes the UI offers; add entries if the dtype select grows.
+
+## 014. IndexedDB model cache for insecure origins
+
+- **Status:** accepted (2026-07-23, user question: "can't the model download be persisted?")
+- **Context:** on secure origins transformers.js already persists model files in the Cache API — deployed (https) and localhost visits download once. But the user's real-device workflow is a phone hitting `http://<LAN-IP>`, an insecure origin where the Cache API doesn't exist ("Unable to open cache" warning) and the plain HTTP cache also misses because Hugging Face serves per-request signed redirect URLs. Result: ~92 MB re-downloaded every visit.
+- **Decision:** inside the TTS worker, **only when `typeof caches === "undefined"`**, wrap `self.fetch`: GET requests to `huggingface.co`/`hf.co` are served from an IndexedDB store (`oplay-model-cache` db, `files` store, keyed by the stable resolve URL — IDB works on insecure origins); misses hit the network and the response body is stored **as an ArrayBuffer** on the way through — WebKit refuses to store Blobs into IDB from a worker ("Error preparing Blob/File data to be stored in object store"), which silently no-opped the first version of this cache. Best-effort: any IDB failure (quota, etc.) falls through to the network. Secure origins keep the standard Cache API path untouched.
+- **Rationale:** fetch-level interception is version-proof (no dependence on which transformers.js instance kokoro-js resolves, unlike `env.customCache`) and also catches the per-voice `.bin` fetches that don't go through the transformers hub cache. Scoped to the worker, so no global fetch patching in the page.
+- **Caveats:** keyed on `resolve/main/...` URLs, so an upstream model update won't invalidate the cache (delete the `oplay-model-cache` db to force a re-download); iOS ITP can still evict script-writable storage after ~7 days without interaction.
+
 ## 013. Adaptive streaming buffer with stall-triggered calibration
 
 - **Status:** accepted (2026-07-23, user request after #012: phone playback pauses between sentences when synthesis runs slower than real time)

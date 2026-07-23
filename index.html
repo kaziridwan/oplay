@@ -139,6 +139,13 @@ input[type=range]{accent-color:var(--brass);width:110px}
 .toggle.on i{transform:translateX(16px);background:var(--ink)}
 .btn-line{width:100%;text-align:center;padding:9px;border:1px solid var(--line);border-radius:8px;font-size:13px;font-weight:500;color:var(--text-dim);transition:background .15s}
 .btn-line:hover{background:var(--panel-2)}
+#model-list{display:flex;flex-direction:column;gap:6px;margin:10px 0 12px}
+.model-row{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-dim);background:var(--panel-2);border:1px solid var(--line);border-radius:7px;padding:7px 8px 7px 10px}
+.model-row .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.model-row .size{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted);flex:none}
+.model-row .del{color:var(--faint);font-size:13px;line-height:1;padding:3px 6px;border-radius:5px;flex:none}
+.model-row .del:hover{color:var(--danger);background:rgba(201,106,90,.1)}
+.model-empty{font-size:12px;color:var(--faint)}
 
 /* ---------- Paste modal ---------- */
 #paste-modal{position:fixed;top:50%;left:50%;transform:translate(-50%,-46%);opacity:0;pointer-events:none;width:min(560px,94vw);max-height:86vh;background:var(--panel);border:1px solid var(--line);border-radius:12px;z-index:21;display:flex;flex-direction:column;transition:opacity .18s,transform .18s}
@@ -247,6 +254,14 @@ input[type=range]{accent-color:var(--brass);width:110px}
       <button class="btn-line" id="btn-load-model" style="margin-top:12px">Load model now</button>
     </div>
     <div class="set-group">
+      <h4>Model storage</h4>
+      <div class="set-row"><label>Cache models on this device</label><button class="toggle on" id="toggle-cache" role="switch" aria-checked="true"><i></i></button></div>
+      <div class="set-row"><label>Keep every precision</label><button class="toggle" id="toggle-keep-models" role="switch" aria-checked="false"><i></i></button></div>
+      <p class="set-note">On: switching backend or precision keeps the previous download, so switching back needs no network. Off: only the precision in use is kept.</p>
+      <div id="model-list"></div>
+      <button class="btn-line" id="btn-clear-models">Clear all downloaded models</button>
+    </div>
+    <div class="set-group">
       <h4>Streaming</h4>
       <div class="set-row"><label for="buffer-ahead">Audio buffer</label><div style="display:flex;align-items:center;gap:8px"><input type="range" id="buffer-ahead" min="4" max="90" step="1"><span id="buffer-out" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);width:36px;text-align:right">–</span></div></div>
       <p class="set-note" id="buffer-live">Nothing buffered yet.</p>
@@ -338,7 +353,11 @@ const idbAll  = (store)=>tx(store,"readonly",s=>s.getAll());
 const idbDel  = (store,key)=>tx(store,"readwrite",s=>s.delete(key));
 
 /* ---------------- Settings ---------------- */
-const DEFAULTS = { voice:"af_heart", speed:1, device:"auto", dtype:"auto", autoscroll:true, bufferAhead:0 };  // bufferAhead 0 = auto
+const DEFAULTS = { voice:"af_heart", speed:1, device:"auto", dtype:"auto", autoscroll:true,
+  bufferAhead:0,        // streaming buffer target seconds; 0 = auto
+  modelCache:true,      // persist model downloads in IndexedDB
+  keepAllModels:false,  // keep every precision variant, not just the one in use
+};
 const settings = Object.assign({}, DEFAULTS, (await idbGet("kv","settings")) || {});
 const saveSettings = ()=>idbPut("kv", {...settings}, "settings");
 
@@ -629,11 +648,59 @@ if (typeof ReadableStream !== "undefined" && !ReadableStream.prototype[Symbol.as
   };
   ReadableStream.prototype[Symbol.asyncIterator] = ReadableStream.prototype.values;
 }
+/* Model files are cached in the oplay-model-cache IndexedDB (works on
+   insecure origins too, where the Cache API is absent and HF's signed
+   redirect URLs defeat the HTTP cache). "files" holds bodies keyed by the
+   stable resolve URL; "meta" holds byte sizes so the page can list models
+   without materializing them. Bodies are ArrayBuffers — WebKit cannot put
+   Blobs into IDB from a worker ("Error preparing Blob/File data..."). The
+   wrap honors cacheEnabled (main sends it with load and via op:"config");
+   any cache failure falls through to the network. */
+let cacheEnabled = true;
+const dbp = new Promise((res, rej) => {
+  const r = indexedDB.open("oplay-model-cache", 2);
+  r.onupgradeneeded = () => {
+    const d = r.result;
+    if (!d.objectStoreNames.contains("files")) d.createObjectStore("files");
+    if (!d.objectStoreNames.contains("meta")) d.createObjectStore("meta");
+  };
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+const idb = (mode, stores, fn) => dbp.then(db => new Promise((res, rej) => {
+  const tx = db.transaction(stores, mode);
+  const req = fn.apply(null, stores.map(s => tx.objectStore(s)));
+  tx.oncomplete = () => res(req && req.result);
+  tx.onerror = () => rej(tx.error);
+}));
+const realFetch = self.fetch.bind(self);
+self.fetch = async (input, init) => {
+  const url = typeof input === "string" ? input : input.url;
+  const method = (init && init.method) || (typeof input === "object" && input.method) || "GET";
+  if (!cacheEnabled || method !== "GET" || !/huggingface\.co|hf\.co/.test(url)) return realFetch(input, init);
+  const hit = await idb("readonly", ["files"], f => f.get(url)).catch(() => null);
+  if (hit) return new Response(hit, { status: 200 });
+  const resp = await realFetch(input, init);
+  if (resp.ok) resp.clone().arrayBuffer().then(b =>
+    idb("readwrite", ["files", "meta"], (f, m) => (m.put(b.byteLength, url), f.put(b, url)))
+  ).catch(() => {});
+  return resp;
+};
 let tts = null;
 self.onmessage = async (e) => {
   const msg = e.data;
   try {
+    if (msg.op === "config") { cacheEnabled = msg.cache !== false; return; }
     if (msg.op === "load") {
+      cacheEnabled = msg.cache !== false;
+      /* One cache to manage: stop transformers.js from double-caching in the
+         Cache API on secure origins. Same URL kokoro-js's bundle resolves, so
+         we get the same module instance; if the CDN ever re-resolves the
+         version this silently degrades to double-caching, nothing breaks. */
+      try {
+        const t = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/+esm");
+        t.env.useBrowserCache = false;
+      } catch {}
       const mod = await import("https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm");
       tts = await mod.KokoroTTS.from_pretrained(msg.model, {
         dtype: msg.dtype, device: msg.device,
@@ -684,9 +751,63 @@ function rpc(payload, onProgress){
   });
 }
 const engineLoad = (device, dtype, onProgress) =>
-  rpc({ op:"load", model: MODEL_ID, device, dtype }, onProgress);
+  rpc({ op:"load", model: MODEL_ID, device, dtype, cache: settings.modelCache }, onProgress);
 const engineGenerate = (text) =>
   rpc({ op:"generate", text, voice: settings.voice, speed: +settings.speed });
+
+/* ---------------- Model cache manager (decisions #015) ----------------
+   Page-side view of the worker's oplay-model-cache db (same origin, shared).
+   Listing reads only the "meta" store so no model bytes are materialized. */
+const DTYPE_FILE = { fp32:"model.onnx", fp16:"model_fp16.onnx", q8:"model_quantized.onnx", q4:"model_q4.onnx" };
+let modelDbP = null;
+const modelDb = () => modelDbP ??= new Promise((res, rej) => {
+  const r = indexedDB.open("oplay-model-cache", 2);
+  r.onupgradeneeded = () => {
+    const d = r.result;
+    if(!d.objectStoreNames.contains("files")) d.createObjectStore("files");
+    if(!d.objectStoreNames.contains("meta")) d.createObjectStore("meta");
+  };
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+async function modelCacheList(){
+  const db = await modelDb();
+  return new Promise((res, rej) => {
+    const s = db.transaction("meta", "readonly").objectStore("meta");
+    const keys = s.getAllKeys(), sizes = s.getAll();
+    let n = 0;
+    const done = () => { if(++n === 2) res(keys.result.map((k, i) => ({ url: k, bytes: sizes.result[i] || 0 }))); };
+    keys.onsuccess = done; sizes.onsuccess = done;
+    keys.onerror = sizes.onerror = () => rej(s.transaction.error);
+  });
+}
+async function modelCacheDelete(urls){
+  const db = await modelDb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(["files", "meta"], "readwrite");
+    for(const u of urls){ tx.objectStore("files").delete(u); tx.objectStore("meta").delete(u); }
+    tx.oncomplete = res;
+    tx.onerror = () => rej(tx.error);
+  });
+}
+async function clearModelCache(){
+  const db = await modelDb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(["files", "meta"], "readwrite");
+    tx.objectStore("files").clear(); tx.objectStore("meta").clear();
+    tx.oncomplete = res;
+    tx.onerror = () => rej(tx.error);
+  });
+}
+/* single-variant mode: after a load, drop the .onnx files of every other precision */
+async function pruneOtherModels(){
+  if(settings.keepAllModels || !ttsKey) return;
+  const keep = DTYPE_FILE[ttsKey.split("|")[1]];
+  if(!keep) return;
+  const entries = await modelCacheList().catch(() => []);
+  const drop = entries.filter(e => /\/onnx\//.test(e.url) && !e.url.endsWith("/" + keep)).map(e => e.url);
+  if(drop.length) await modelCacheDelete(drop).catch(() => {});
+}
 
 function resolvedEngine(){
   /* auto avoids webgpu on mobile: it implies the fp32 (~326 MB) model, which
@@ -728,6 +849,7 @@ async function ensureModel(){
     }
     populateVoices();
     modelStatus("ready", `Ready · ${ttsKey.replace("|", " · ")}`);
+    pruneOtherModels().catch(() => {}).finally(() => renderModelList());
   })().catch(err => { modelStatus("", "Model failed to load"); throw err; })
      .finally(() => { loadingModel = null; });
   return loadingModel;
@@ -1048,7 +1170,11 @@ $("#buffer-ahead").addEventListener("input", e => {
 });
 
 /* settings drawer */
-const openSettings = o => { $("#settings").classList.toggle("open", o); $("#scrim").classList.toggle("open", o); };
+const openSettings = o => {
+  $("#settings").classList.toggle("open", o);
+  $("#scrim").classList.toggle("open", o);
+  if(o) renderModelList();
+};
 $("#btn-settings").addEventListener("click", ()=>openSettings(true));
 $("#btn-close-settings").addEventListener("click", ()=>openSettings(false));
 const openSidebar = o => { $("#sidebar").classList.toggle("open", o); $("#scrim").classList.toggle("open", o); };
@@ -1103,6 +1229,59 @@ $("#toggle-scroll").addEventListener("click", e => {
   saveSettings();
 });
 
+/* model storage */
+const setToggle = (el, on) => { el.classList.toggle("on", on); el.setAttribute("aria-checked", on); };
+async function renderModelList(){
+  const box = $("#model-list");
+  const entries = await modelCacheList().catch(() => []);
+  const rows = [];
+  const misc = { label: "Config & tokenizer", urls: [], bytes: 0 };
+  for(const e of entries){
+    const file = e.url.split("/").pop();
+    if(/\/onnx\//.test(e.url)){
+      const dt = Object.keys(DTYPE_FILE).find(k => DTYPE_FILE[k] === file) || file;
+      rows.push({ label: `Kokoro-82M · ${dt}`, urls: [e.url], bytes: e.bytes });
+    } else if(file.endsWith(".bin")){
+      rows.push({ label: `Voice · ${file.slice(0, -4)}`, urls: [e.url], bytes: e.bytes });
+    } else {
+      misc.urls.push(e.url); misc.bytes += e.bytes;
+    }
+  }
+  if(misc.urls.length) rows.push(misc);
+  box.innerHTML = "";
+  if(!rows.length){ box.innerHTML = `<p class="model-empty">No models stored on this device.</p>`; return; }
+  for(const row of rows){
+    const el = document.createElement("div");
+    el.className = "model-row";
+    el.innerHTML = `<span class="t"></span><span class="size">${(row.bytes / 1048576).toFixed(1)} MB</span><button class="del" title="Delete">✕</button>`;
+    el.querySelector(".t").textContent = row.label;
+    el.querySelector(".del").setAttribute("aria-label", "Delete " + row.label);
+    el.querySelector(".del").addEventListener("click", async () => {
+      await modelCacheDelete(row.urls).catch(() => {});
+      renderModelList();
+    });
+    box.appendChild(el);
+  }
+}
+$("#toggle-cache").addEventListener("click", e => {
+  settings.modelCache = !settings.modelCache;
+  setToggle(e.currentTarget, settings.modelCache);
+  saveSettings();
+  ttsWorker?.postMessage({ op: "config", cache: settings.modelCache });
+});
+$("#toggle-keep-models").addEventListener("click", e => {
+  settings.keepAllModels = !settings.keepAllModels;
+  setToggle(e.currentTarget, settings.keepAllModels);
+  saveSettings();
+  if(!settings.keepAllModels) pruneOtherModels().catch(() => {}).finally(() => renderModelList());
+});
+$("#btn-clear-models").addEventListener("click", async () => {
+  if(!confirm("Delete all locally stored model files?")) return;
+  await clearModelCache().catch(() => {});
+  renderModelList();
+  toast("Cleared downloaded models.");
+});
+
 /* file intake: picker + drag & drop */
 const fileInput = $("#file-input");
 $("#btn-add").addEventListener("click", ()=>fileInput.click());
@@ -1126,6 +1305,9 @@ addEventListener("drop", async e => {
 setSpeed(settings.speed);
 syncBufferUI();
 $("#toggle-scroll").classList.toggle("on", settings.autoscroll);
+setToggle($("#toggle-cache"), settings.modelCache);
+setToggle($("#toggle-keep-models"), settings.keepAllModels);
+renderModelList();
 populateVoices();
 state.docs = ((await idbAll("docs")) || []).sort((a,b)=>b.lastOpenedAt - a.lastOpenedAt);
 renderLibrary();
