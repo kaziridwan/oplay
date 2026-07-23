@@ -263,9 +263,9 @@ input[type=range]{accent-color:var(--brass);width:110px}
     </div>
     <div class="set-group">
       <h4>Streaming</h4>
-      <div class="set-row"><label for="buffer-ahead">Audio buffer</label><div style="display:flex;align-items:center;gap:8px"><input type="range" id="buffer-ahead" min="4" max="90" step="1"><span id="buffer-out" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);width:36px;text-align:right">–</span></div></div>
+      <div class="set-row"><label for="buffer-ahead">Audio buffer</label><div style="display:flex;align-items:center;gap:8px"><input type="range" id="buffer-ahead" min="4" max="300" step="1"><span id="buffer-out" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);width:36px;text-align:right">–</span></div></div>
       <p class="set-note" id="buffer-live">Nothing buffered yet.</p>
-      <p class="set-note">Seconds of speech synthesized ahead of the playhead. Bigger rides out slow synthesis on phones; smaller starts faster. Raises itself when playback stalls waiting for the engine.</p>
+      <p class="set-note">Seconds of speech synthesized ahead of the playhead. Bigger rides out slow synthesis on phones; smaller starts faster. Raises itself when playback stalls. On phones, playback holds until a full buffer is ready before starting.</p>
     </div>
     <div class="set-group">
       <h4>Reading</h4>
@@ -911,7 +911,7 @@ document.addEventListener("visibilitychange", ()=>{
   if(!document.hidden && player.playing && !player.paused) resumeCtx();
 });
 
-const player = { epoch:0, playing:false, paused:false, curr:-1, source:null, contiguous:false };
+const player = { epoch:0, playing:false, paused:false, curr:-1, source:null, contiguous:false, needPreroll:false };
 const cache = new Map();            // sentence index -> AudioBuffer
 let cacheTag = "";                  // voice|speed the cache was built with
 let genChain = Promise.resolve();   // serialize ONNX inference
@@ -924,7 +924,7 @@ function cacheCheck(){
    ~1 MB per 10 s of speech. The ahead window must stay comfortably larger
    than any buffer target so eviction never fights maintainBuffer(). */
 function evictCache(i){
-  const BEHIND = IS_MOBILE ? 6 : 40, AHEAD = IS_MOBILE ? 60 : 90;
+  const BEHIND = IS_MOBILE ? 6 : 40, AHEAD = 240;   // must exceed any reachable buffer target (≤300 s)
   for(const k of cache.keys())
     if(typeof k === "number" && (k < i - BEHIND || k > i + AHEAD)) cache.delete(k);
 }
@@ -935,8 +935,9 @@ function evictCache(i){
    synthesizing ahead in the background until bufferTarget() seconds are
    contiguously cached; a stall in loop() calibrates the target. */
 const MIN_BUFFER = IS_MOBILE ? 10 : 4;                 // healthy floor, seconds
+const MAX_BUFFER = 300;
 const bufferTarget = () =>
-  Math.max(settings.bufferAhead > 0 ? settings.bufferAhead : (IS_MOBILE ? 25 : 8), MIN_BUFFER);
+  Math.max(settings.bufferAhead > 0 ? settings.bufferAhead : (IS_MOBILE ? 30 : 8), MIN_BUFFER);
 function bufferAhead(){                                 // contiguous lead from the playhead
   let secs = 0, next = player.curr + 1;
   for(; next < state.flat.length; next++){
@@ -953,12 +954,29 @@ function maintainBuffer(){
   if(secs >= bufferTarget()) return;
   if(next < state.flat.length) prefetch(next);          // one at a time; refills on completion
 }
+/* Mobile pre-roll (decisions #016): hold playback — at start, and again after
+   a mid-play underrun — until a full buffer window is cached ahead of the
+   playhead, so pauses are rare and batched instead of per-sentence. Progress
+   shows in the transport counter; maintainBuffer() does the actual filling. */
+async function preRoll(ep){
+  if(!IS_MOBILE) return;
+  setBusy(true);
+  while(ep === player.epoch && player.playing){
+    const { secs, next } = bufferAhead();
+    if(secs >= bufferTarget() || next >= state.flat.length) break;
+    $("#counter").innerHTML = `buffering <b>${Math.floor(secs)} s</b> / ${bufferTarget()} s`;
+    maintainBuffer();
+    await new Promise(r => setTimeout(r, 250));
+  }
+  syncBufferLive();
+}
+
 /* Runs ONLY when a between-sentence pause was actually detected (a cache
    miss mid-continuous-playback). Long pause → grow the target to cover it;
    negligible pause → trim gently. Persisted with the rest of settings. */
 function calibrateBuffer(stallSecs){
   const cur = bufferTarget();
-  const next = Math.round(Math.min(90, Math.max(MIN_BUFFER,
+  const next = Math.round(Math.min(MAX_BUFFER, Math.max(MIN_BUFFER,
     stallSecs < 0.3 ? cur * 0.95 : cur + stallSecs * 1.5)));
   if(next === cur) return;
   settings.bufferAhead = next;
@@ -1038,6 +1056,7 @@ async function playFrom(i){
   unlockAudio();   // runs synchronously inside the tap that started playback
   player.playing = true; player.paused = false; player.curr = i;
   player.contiguous = false;   // a fresh start's wait is latency, not a stall — don't calibrate on it
+  player.needPreroll = true;   // mobile holds the first sound until a full window is buffered
   markActive(i, true); savePosition(i); updateTransport();
   try{ await ensureModel(); }catch(err){ toast("Couldn’t load the model: " + err.message); stopAll(); return; }
   if(ep !== player.epoch) return;
@@ -1049,8 +1068,9 @@ async function loop(ep){
     cacheCheck();
     evictCache(i);
     markActive(i, true); savePosition(i); updateTransport();
-    let buf = cache.get(i);
+    let buf = cache.get(i), underrun = false;
     if(!buf){
+      underrun = true;
       setBusy(true);
       const stallStart = performance.now();
       try{ buf = await synth(state.flat[i].text); }
@@ -1062,6 +1082,12 @@ async function loop(ep){
       cache.set(i, buf);
       /* a cache miss mid-continuous-playback = an audible pause between lines */
       if(player.contiguous) calibrateBuffer((performance.now() - stallStart) / 1000);
+    }
+    if(player.needPreroll || (underrun && IS_MOBILE)){
+      await preRoll(ep);                  // batch the wait: refill a whole window before resuming
+      if(ep !== player.epoch) return;
+      player.needPreroll = false;
+      updateTransport();
     }
     setBusy(false);
     maintainBuffer();

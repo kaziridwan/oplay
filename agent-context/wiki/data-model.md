@@ -48,7 +48,7 @@ Single key **`"settings"`**:
   device: "auto" | "webgpu" | "wasm",
   dtype:  "auto" | "fp32" | "fp16" | "q8" | "q4",
   autoscroll: true,
-  bufferAhead: 0,           // streaming buffer target in seconds; 0 = auto (25 mobile / 8 desktop).
+  bufferAhead: 0,           // streaming buffer target in seconds; 0 = auto (30 mobile / 8 desktop), max 300.
                             // Written by the slider AND by the stall calibrator (decisions #013),
                             // so unlike device/dtype this "auto" does get replaced once calibrated.
   modelCache: true,         // persist model downloads in the oplay-model-cache db (decisions #014/#015)

@@ -2,6 +2,14 @@
 
 ADR-style log. Newest at the top. Each entry should let a future agent understand *why* without re-deriving it. All entries below date from the initial build session (2026-07-23).
 
+## 016. Mobile pre-roll: hold playback until a full buffer window is ready
+
+- **Status:** accepted (2026-07-23, user request: "more aggressive buffering mechanism on mobile")
+- **Context:** #013 filled the buffer *concurrently* with playback: audio started after one sentence, and on devices where synthesis runs slower than real time the buffer never got ahead — the listener got audio quickly but then per-sentence stalls. The user prefers the video-player model: wait longer up front, then play uninterrupted stretches.
+- **Decision:** on mobile only, `preRoll(ep)` holds playback until `bufferAhead().secs >= bufferTarget()` (or the document end is inside the buffered range). It runs (a) on every fresh start (`player.needPreroll`, set by `playFrom`) and (b) after any mid-play underrun, so a stall re-buffers one full window instead of dribbling sentence-by-sentence. While holding, the transport counter shows `buffering N s / M s` and the play button pulses; `maintainBuffer()` does the filling, `preRoll` only watches, epoch-guarded like every other await. The stall calibrator (#013) still measures the underrun and raises the target. Mobile default target went 25 → **30 s** and the slider/calibrator max 90 → **300 s** (cache-eviction ahead-window widened to 240 sentences to stay clear of the max). Desktop is unchanged — no pre-roll gate.
+- **Rationale:** with slower-than-real-time synthesis, start-fast means stall-often; the window model converts many small pauses into one visible, labeled buffering phase. Seeks with a warm buffer skip the gate automatically (the condition is already met), so the cost lands only where it buys something.
+- **Alternatives considered:** gating desktop too (no need — desktop synthesis outruns playback); a fixed 2× window pre-roll (start at 60 s for a 30 s target: doubles the wait for marginal gain since the window keeps refilling during playback anyway); time-boxing the pre-roll (rejected for now — the counter makes the wait legible, and the calibrator would fight a time-box).
+
 ## 015. Model-storage controls: cache toggle, keep-all-precisions, per-model delete, clear-all
 
 - **Status:** accepted (2026-07-23, user request)
