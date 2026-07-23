@@ -17,8 +17,8 @@ Chunk boundaries are load-bearing (they key the cache, highlight, and saved posi
 ### Plain text (`parsePlain`)
 Split on blank lines → one unlabeled section. Nothing subtle.
 
-### Markdown (`parseMarkdown`)
-`marked.parse()` (v12, sync) → `DOMParser` → `blocksFromDom()`. Formatting is deliberately discarded — this is a listening app; headings/list items become ordinary paragraphs of speech.
+### Markdown (`parseMarkdown` / `mdToSections`)
+`marked.parse()` (v12, sync) → `DOMParser` → `blocksFromDom()`. Formatting is deliberately discarded — this is a listening app; headings/list items become ordinary paragraphs of speech. The string-level pipeline lives in `mdToSections(text)` so the paste-Markdown path (below) shares it; `parseMarkdown(file)` is just `file.text()` → `mdToSections`.
 
 ### PDF (`parsePdf`)
 pdf.js is dynamically imported; **the worker URL is pinned to the same 4.4.168 version as the main module — keep them in lockstep or pdf.js throws.** Per page:
@@ -42,6 +42,12 @@ JSZip + `DOMParser`, no epub.js dependency:
 
 Selects `p, h1–h6, li, blockquote, figcaption, dd, dt, pre`, then filters to **top-most** matches (drops any node contained by another match) to avoid double-reading nested structures (`li > p`). O(n²) in matched nodes — fine at chapter scale; revisit only if a pathological document proves slow.
 
-## Import flow (`importFile`)
+## Import flow (`importFile` → `addDoc`)
 
-Extension-dispatched (`epub`/`pdf`/`md|markdown`/everything-else→plain). Empty parse results throw ("no readable text found") and toast the error. On success: build the doc record, persist, prepend to library, auto-open, toast the sentence count. Intake paths: file picker (sidebar + hero buttons) and full-window drag-drop with a depth counter so child `dragleave`s don't flicker the overlay.
+`importFile` is extension-dispatched (`epub`/`pdf`/`md|markdown`/everything-else→plain) and delegates doc creation to `addDoc({title, type, sections})`, the single sink for all intake paths: it computes the sentence total (empty → throw "no readable text found"), builds the record with `newId()`, persists, prepends to the library, auto-opens, and toasts the count.
+
+**`newId()`** wraps `crypto.randomUUID` with a `crypto.getRandomValues` fallback because `randomUUID` only exists in secure contexts — a phone loading the dev server over plain http (`http://192.168.x.x`) has no secure context, and import used to throw there (decisions #010).
+
+Intake paths:
+- **File picker** (sidebar "+ Add file" + hero button) and full-window **drag-drop** with a depth counter so child `dragleave`s don't flicker the overlay.
+- **Paste Markdown** (`#paste-modal`, opened from the sidebar "Paste" button or the hero "paste Markdown" link): textarea + optional title → `mdToSections()` → `addDoc` with `type:"MD"`. When the title is blank, `guessPasteTitle()` takes the first ATX heading, else the first non-empty line, stripped of Markdown punctuation and clipped to 80 chars.

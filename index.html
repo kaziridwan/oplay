@@ -96,6 +96,7 @@ select,input[type=range]{font-family:inherit;color:inherit}
 #hero .cta{margin-top:30px;font-weight:600;font-size:14px;color:var(--ink);background:var(--brass);padding:11px 22px;border-radius:8px}
 #hero .cta:hover{filter:brightness(1.08)}
 #hero .hint{margin-top:14px;font-size:12px;color:var(--faint)}
+.hint-link{font-size:inherit;color:var(--brass);text-decoration:underline;text-underline-offset:2px}
 
 /* ---------- Transport ---------- */
 #transport{position:absolute;left:0;right:0;bottom:0;height:var(--transport-h);background:color-mix(in srgb,var(--panel) 92%,transparent);backdrop-filter:blur(10px);border-top:1px solid var(--line);display:none;align-items:center;gap:14px;padding:0 20px;z-index:5}
@@ -139,6 +140,19 @@ input[type=range]{accent-color:var(--brass);width:110px}
 .btn-line{width:100%;text-align:center;padding:9px;border:1px solid var(--line);border-radius:8px;font-size:13px;font-weight:500;color:var(--text-dim);transition:background .15s}
 .btn-line:hover{background:var(--panel-2)}
 
+/* ---------- Paste modal ---------- */
+#paste-modal{position:fixed;top:50%;left:50%;transform:translate(-50%,-46%);opacity:0;pointer-events:none;width:min(560px,94vw);max-height:86vh;background:var(--panel);border:1px solid var(--line);border-radius:12px;z-index:21;display:flex;flex-direction:column;transition:opacity .18s,transform .18s}
+#paste-modal.open{opacity:1;pointer-events:auto;transform:translate(-50%,-50%)}
+#paste-modal header{display:flex;align-items:center;justify-content:space-between;padding:18px 22px;border-bottom:1px solid var(--line-soft)}
+#paste-modal header h3{font-family:var(--serif);font-weight:400;font-size:20px}
+#paste-modal .body{padding:16px 22px 22px;display:flex;flex-direction:column;gap:12px;overflow-y:auto}
+#paste-title{background:var(--panel-2);border:1px solid var(--line);border-radius:7px;padding:9px 11px;font-size:13px;font-family:inherit;color:var(--text)}
+#paste-text{background:var(--panel-2);border:1px solid var(--line);border-radius:7px;padding:11px;font-size:13px;font-family:var(--mono);color:var(--text);line-height:1.55;min-height:32vh;resize:vertical}
+#paste-title::placeholder,#paste-text::placeholder{color:var(--faint)}
+#btn-paste-add{font-weight:600;font-size:13.5px;color:var(--ink);background:var(--brass);padding:10px;border-radius:8px}
+#btn-paste-add:hover{filter:brightness(1.08)}
+.lib-actions{display:flex;gap:6px}
+
 /* ---------- Toast & drop ---------- */
 #toast{position:fixed;bottom:calc(var(--transport-h) + 18px);left:50%;transform:translateX(-50%) translateY(8px);background:var(--panel-2);border:1px solid var(--line);color:var(--text-dim);padding:9px 16px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:30;max-width:80vw}
 #toast.show{opacity:1;transform:translateX(-50%)}
@@ -166,7 +180,10 @@ input[type=range]{accent-color:var(--brass);width:110px}
     <div class="brand"><h1>Oplay</h1><span>Kokoro · on-device</span><button class="icon-btn" id="btn-close-sidebar" aria-label="Close library">✕</button></div>
     <div class="lib-head">
       <h2>Library</h2>
-      <button class="btn-add" id="btn-add">+ Add file</button>
+      <div class="lib-actions">
+        <button class="btn-add" id="btn-paste" title="Paste Markdown or plain text">Paste</button>
+        <button class="btn-add" id="btn-add">+ Add file</button>
+      </div>
     </div>
     <nav id="library" aria-label="Document library"></nav>
     <div id="model-chip">
@@ -191,7 +208,7 @@ input[type=range]{accent-color:var(--brass);width:110px}
           <p class="sub">Oplay reads documents aloud with Kokoro-82M, streamed sentence by sentence — entirely in this tab. Nothing leaves your browser, and it remembers where you left off in every file.</p>
           <div class="formats"><span>EPUB</span><span>PDF</span><span>Markdown</span><span>Plain text</span></div>
           <button class="cta" id="hero-add">Add a document</button>
-          <p class="hint">…or drop a file anywhere on this page</p>
+          <p class="hint">…or drop a file anywhere on this page, or <button class="hint-link" id="hero-paste">paste Markdown</button></p>
         </div>
         <div class="page" id="page" hidden></div>
       </div>
@@ -240,6 +257,15 @@ input[type=range]{accent-color:var(--brass);width:110px}
   </div>
 </aside>
 
+<aside id="paste-modal" role="dialog" aria-label="Paste Markdown">
+  <header><h3>Paste Markdown</h3><button class="icon-btn" id="btn-close-paste" aria-label="Close">✕</button></header>
+  <div class="body">
+    <input type="text" id="paste-title" placeholder="Title (optional — taken from the first heading if left blank)">
+    <textarea id="paste-text" placeholder="Paste Markdown or plain text…"></textarea>
+    <button id="btn-paste-add">Add to library</button>
+  </div>
+</aside>
+
 <div id="toast" role="status"></div>
 <div id="dropzone"><div class="in">Drop to add to your library</div></div>
 <input type="file" id="file-input" accept=".txt,.md,.markdown,.epub,.pdf,text/plain,application/pdf,application/epub+zip" multiple hidden>
@@ -250,6 +276,34 @@ input[type=range]{accent-color:var(--brass);width:110px}
    Storage: IndexedDB · TTS: kokoro-js (ONNX, WebGPU/WASM) · No server
    ================================================================= */
 const $ = (s)=>document.querySelector(s);
+
+/* ---------------- Platform shims ---------------- */
+/* WebKit (every iOS browser + desktop Safari) lacks async-iterable
+   ReadableStream. phonemizer's espeak-ng loader (inside kokoro-js) does
+   `for await (const chunk of blob.stream().pipeThrough(new DecompressionStream(...)))`
+   at import time; without this shim that rejects unhandled and every
+   tts.generate() call hangs forever — model "ready", no audio, no error. */
+if(typeof ReadableStream !== "undefined" && !ReadableStream.prototype[Symbol.asyncIterator]){
+  ReadableStream.prototype.values ??= function({ preventCancel = false } = {}){
+    const reader = this.getReader();
+    return {
+      async next(){
+        try{
+          const r = await reader.read();
+          if(r.done) reader.releaseLock();
+          return r;
+        }catch(err){ reader.releaseLock(); throw err; }
+      },
+      async return(value){
+        if(!preventCancel) await reader.cancel(value);
+        reader.releaseLock();
+        return { done:true, value };
+      },
+      [Symbol.asyncIterator](){ return this; },
+    };
+  };
+  ReadableStream.prototype[Symbol.asyncIterator] = ReadableStream.prototype.values;
+}
 
 /* ---------------- IndexedDB ---------------- */
 const db = await new Promise((res,rej)=>{
@@ -336,11 +390,14 @@ async function parsePlain(file){
   const paras = text.split(/\n\s*\n/).map(s=>s.trim()).filter(Boolean);
   return { sections: [parasToSection(null, paras)] };
 }
-async function parseMarkdown(file){
-  const html = marked.parse(await file.text());
+function mdToSections(text){
+  const html = marked.parse(text);
   const dom = new DOMParser().parseFromString(html, "text/html");
   dom.querySelectorAll("script,style").forEach(n=>n.remove());
-  return { sections: [parasToSection(null, blocksFromDom(dom.body))] };
+  return [parasToSection(null, blocksFromDom(dom.body))];
+}
+async function parseMarkdown(file){
+  return { sections: mdToSections(await file.text()) };
 }
 async function parsePdf(file){
   const pdfjs = await import("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs");
@@ -389,6 +446,30 @@ async function parseEpub(file){
   return { sections, title };
 }
 
+/* crypto.randomUUID exists only in secure contexts — a phone loading the dev
+   server over plain http (http://192.168.x.x) doesn't have one. getRandomValues
+   works everywhere. */
+const newId = () => crypto.randomUUID?.() ??
+  "10000000-1000-4000-8000-100000000000".replace(/[018]/g,
+    c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c/4).toString(16));
+
+async function addDoc({ title, type, sections }){
+  const total = sections.reduce((n,s)=>n + s.paras.reduce((m,p)=>m + p.length, 0), 0);
+  if(!total) throw new Error("no readable text found");
+  const doc = {
+    id: newId(),
+    title: title.slice(0, 200),
+    type, sections, total,
+    position: 0, addedAt: Date.now(), lastOpenedAt: Date.now(),
+  };
+  await idbPut("docs", doc);
+  state.docs.unshift(doc);
+  renderLibrary();
+  openDoc(doc);
+  toast(`Added “${doc.title}” — ${total.toLocaleString()} sentences`);
+  return doc;
+}
+
 async function importFile(file){
   const name = file.name || "Untitled";
   const ext = name.toLowerCase().split(".").pop();
@@ -399,19 +480,7 @@ async function importFile(file){
     else if(ext === "pdf"){ parsed = await parsePdf(file); type = "PDF"; }
     else if(ext === "md" || ext === "markdown"){ parsed = await parseMarkdown(file); type = "MD"; }
     else { parsed = await parsePlain(file); type = "TXT"; }
-    const total = parsed.sections.reduce((n,s)=>n + s.paras.reduce((m,p)=>m + p.length, 0), 0);
-    if(!total) throw new Error("no readable text found");
-    const doc = {
-      id: crypto.randomUUID(),
-      title: (parsed.title || name.replace(/\.[^.]+$/,"")).slice(0, 200),
-      type, sections: parsed.sections, total,
-      position: 0, addedAt: Date.now(), lastOpenedAt: Date.now(),
-    };
-    await idbPut("docs", doc);
-    state.docs.unshift(doc);
-    renderLibrary();
-    openDoc(doc);
-    toast(`Added “${doc.title}” — ${total.toLocaleString()} sentences`);
+    await addDoc({ title: parsed.title || name.replace(/\.[^.]+$/,""), type, sections: parsed.sections });
   }catch(err){
     console.error(err);
     toast(`Couldn’t import ${name}: ${err.message}`);
@@ -756,8 +825,10 @@ function updateTransport(){
   const playing = player.playing && !player.paused;
   $("#ic-play").style.display = playing ? "none" : "";
   $("#ic-pause").style.display = playing ? "" : "none";
-  if(state.flat.length && player.curr >= 0)
-    $("#counter").innerHTML = `<b>${(player.curr+1).toLocaleString()}</b> / ${state.flat.length.toLocaleString()}`;
+  if(state.flat.length && player.curr >= 0){
+    const cur = Math.min(player.curr, state.flat.length - 1) + 1;
+    $("#counter").innerHTML = `<b>${cur.toLocaleString()}</b> / ${state.flat.length.toLocaleString()}`;
+  }
   else $("#counter").textContent = "— / —";
 }
 function setBusy(b){ $("#btn-play").classList.toggle("busy", b); }
@@ -794,9 +865,35 @@ const openSettings = o => { $("#settings").classList.toggle("open", o); $("#scri
 $("#btn-settings").addEventListener("click", ()=>openSettings(true));
 $("#btn-close-settings").addEventListener("click", ()=>openSettings(false));
 const openSidebar = o => { $("#sidebar").classList.toggle("open", o); $("#scrim").classList.toggle("open", o); };
-$("#scrim").addEventListener("click", ()=>{ openSettings(false); openSidebar(false); });
+$("#scrim").addEventListener("click", ()=>{ openSettings(false); openSidebar(false); openPaste(false); });
 $("#menu-btn").addEventListener("click", ()=>openSidebar(true));
 $("#btn-close-sidebar").addEventListener("click", ()=>openSidebar(false));
+
+/* paste-Markdown modal */
+function openPaste(o){
+  $("#paste-modal").classList.toggle("open", o);
+  $("#scrim").classList.toggle("open", o);
+  if(o) $("#paste-text").focus();
+}
+const guessPasteTitle = text =>
+  (text.match(/^#{1,6}\s+(.+)$/m)?.[1] || text.split("\n").find(l=>l.trim()) || "Pasted text")
+    .replace(/[#*_`>\[\]]/g,"").trim().slice(0, 80) || "Pasted text";
+$("#btn-paste").addEventListener("click", ()=>{ openSidebar(false); openPaste(true); });
+$("#hero-paste").addEventListener("click", ()=>openPaste(true));
+$("#btn-close-paste").addEventListener("click", ()=>openPaste(false));
+$("#btn-paste-add").addEventListener("click", async ()=>{
+  const text = $("#paste-text").value.trim();
+  if(!text){ toast("Nothing to add — the text box is empty."); return; }
+  const title = $("#paste-title").value.trim() || guessPasteTitle(text);
+  try{
+    await addDoc({ title, type:"MD", sections: mdToSections(text) });
+    openPaste(false);
+    $("#paste-text").value = ""; $("#paste-title").value = "";
+  }catch(err){
+    console.error(err);
+    toast("Couldn’t add the pasted text: " + err.message);
+  }
+});
 
 $("#device-select").value = settings.device;
 $("#dtype-select").value = settings.dtype;

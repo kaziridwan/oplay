@@ -2,6 +2,22 @@
 
 ADR-style log. Newest at the top. Each entry should let a future agent understand *why* without re-deriving it. All entries below date from the initial build session (2026-07-23).
 
+## 011. ReadableStream async-iteration shim — the actual "no audio on iPhone" root cause
+
+- **Status:** accepted (2026-07-23, same follow-up session as #010; found by the #010 test harness)
+- **Context:** with #009 (gesture unlock) and #010 (`newId()`) in place, the real-WebKit test still failed in a specific way: model loads to "Ready · wasm · q8", the tapped sentence highlights, the play button pulses busy **forever** — no audio, no error toast, main thread idle. Isolation probes showed `tts.generate()` never resolves in WebKit while Chromium is fine, and phonemizer alone reproduces it: kokoro-js phonemizes through `phonemizer` (espeak-ng, Emscripten), whose data loader runs `for await (const chunk of blob.stream().pipeThrough(new DecompressionStream("gzip")))` at import time. **WebKit doesn't implement async iteration of `ReadableStream`** (`Symbol.asyncIterator` missing), so that loop throws `TypeError: undefined is not a function (near '...R of T...')` as an unhandled rejection, the loader's promise never settles for callers, and every `generate()` awaits it forever. Every iOS browser is WebKit, so this killed all audio on iPhone regardless of #009.
+- **Decision:** ship a spec-shaped polyfill of `ReadableStream.prototype.values` / `[Symbol.asyncIterator]` (reader-based `next`/`return`, honors `preventCancel`) in a "Platform shims" section at the very top of the module, before any kokoro-js import can happen.
+- **Rationale:** ~20 lines, standard semantics, no-op on engines that already have it (Chrome, Firefox), fixes desktop Safari too. Verified end-to-end: after the shim, the WebKit iPhone profile produces non-silent samples at the destination (analyser peak ≈ 0.5) and playback advances across sentences.
+- **Alternatives considered:** pinning/patching phonemizer via an import map override (fragile against jsdelivr's dependency-resolved URLs); vendoring phonemizer (violates the zero-build, CDN-only setup); waiting for WebKit to ship it (it's the app's core path on iOS — not acceptable).
+
+## 010. Insecure-context import fix (`newId()`), paste-Markdown intake, and a real-WebKit mobile test harness
+
+- **Status:** accepted (2026-07-23, follow-up mobile report: "still no audio on mobile" after #009)
+- **Context:** #009's audio unlock was correct but mobile still produced no audio. Root cause was upstream of audio entirely: on a phone, the dev server is reached over plain http (`http://192.168.x.x`), which is **not a secure context**, and `crypto.randomUUID` doesn't exist there — so `importFile` threw, no document was ever created, and taps had nothing to play. (Same class of hazard: the Cache API is also absent on insecure origins, so transformers.js re-downloads the model each load there — harmless but slow; WebGPU is likewise secure-context-only, moot since auto already picks WASM on mobile.)
+- **Decision:** (a) `newId()` = `crypto.randomUUID?.()` with a `crypto.getRandomValues`-based UUIDv4 fallback (`getRandomValues` works on insecure origins); all doc creation goes through it. (b) Doc creation was factored into `addDoc({title, type, sections})` shared by `importFile` and the new **paste-Markdown modal** (user request) — which also gives phone users an intake path that doesn't depend on the file picker. (c) Mobile testing is scripted, not manual: Playwright's real WebKit (Safari 26 engine) with an iPhone touch profile, loaded over the insecure LAN origin, with an `AnalyserNode` interposed before `destination` to assert that non-silent samples actually reach the output (`scratchpad` script `mobile-webkit-test.mjs`; recreate from this description if needed).
+- **Rationale:** serving over https on a LAN requires certificates users won't set up; making the app insecure-context-safe is one line. The analyser tap is the only automatable proxy for "audible" — `ctx.state === "running"` alone passes even when a muted/broken graph plays silence.
+- **Alternatives considered:** telling the user to use https/localhost tunneling (rejected: the app should just work); `Math.random()`-based ids (rejected: `getRandomValues` is universally available and collision-safe).
+
 ## 009. Mobile audio: gesture unlock + playback audio session; auto engine avoids WebGPU on mobile
 
 - **Status:** accepted (2026-07-23, mobile bug report: no audio on iPhone in any browser)

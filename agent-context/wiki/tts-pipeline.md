@@ -52,9 +52,11 @@ loop(ep):
 
 Every `await` is followed by an `ep !== player.epoch → return` check. **Preserve this pattern in any modification.**
 
-## Mobile / iOS audio (decisions #009)
+## Mobile / iOS audio (decisions #009, #011)
 
-Mobile WebKit and Chrome refuse to produce sound from an AudioContext that wasn't created/resumed synchronously inside a user gesture. Three mechanisms handle this:
+**WebKit prerequisite (decisions #011):** kokoro-js phonemizes via `phonemizer` (espeak-ng WASM), whose data loader async-iterates a `ReadableStream` at import time. WebKit has no `ReadableStream[Symbol.asyncIterator]`, so without the "Platform shims" block at the top of the module every `tts.generate()` hangs forever on iOS/Safari — model "ready", busy pulse, no audio, no error. **Don't remove or move the shim below the kokoro-js import.**
+
+Mobile WebKit and Chrome also refuse to produce sound from an AudioContext that wasn't created/resumed synchronously inside a user gesture. Three mechanisms handle this:
 
 - `unlockAudio()` — creates the context, `resume()`s it, and plays a 1-sample silent buffer. Called at the top of `playFrom()` (which runs synchronously inside the tap until its first `await`) and in `togglePlay()`'s resume branch. Every gesture that starts sound passes through one of these. **Don't move the `unlockAudio()` call below an `await`.**
 - `navigator.audioSession.type = "playback"` (feature-detected, Safari 16.4+) — without it, iOS treats Web Audio as ambient and the hardware mute switch silences the app.

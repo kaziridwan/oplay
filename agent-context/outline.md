@@ -19,9 +19,10 @@ A single-file web app that reads documents aloud in the browser using the Kokoro
 
 ## Current state
 
-- `index.html` at the bundle root is a complete, reviewed implementation of the brief (~810 lines: markup, full CSS design system, one ES module).
-- Static checks passed (Node `--check` on the extracted module; all `$("#id")` references resolve; tag balance verified). **Never yet executed in a browser** — runtime bugs are likely the first thing to shake out.
-- Two bugs were found and fixed during the session's self-review: a speed-label formatting bug (1.0 → "1.×") and voice-list/`settings.voice` desync after model load.
+- `index.html` at the bundle root is a complete, reviewed implementation of the brief (markup, full CSS design system, one ES module), plus a paste-Markdown intake path.
+- **Verified end-to-end in a real browser engine (2026-07-23):** Playwright's WebKit 26 with an iPhone touch profile, over an insecure LAN origin (matching how a phone reaches the dev server). Paste-import → tap-to-play → actual non-silent audio at the destination (analyser-verified) → sentence advance → position persists across reload. The phonemizer path is also verified in Chromium (Pixel profile). Not yet run: desktop WebGPU path, file-based imports (txt/epub/pdf parsers at runtime), physical devices.
+- Three mobile-blocking bugs found and fixed by that test pass: WebKit's missing `ReadableStream` async iteration hanging every `tts.generate()` (decisions #011 — this was the real "no audio on iPhone" cause), `crypto.randomUUID` absent on insecure origins breaking import (#010), and an end-of-document "5 / 4" counter overrun.
+- Two bugs were found and fixed during the initial session's self-review: a speed-label formatting bug (1.0 → "1.×") and voice-list/`settings.voice` desync after model load.
 - Visual design is deliberate (see `wiki/decisions.md` #007): ink/parchment/brass palette, Literata reading face, active-sentence "playhead" highlight + progress rail.
 
 ## Key decisions
@@ -38,7 +39,7 @@ Full rationale in [wiki/decisions.md](wiki/decisions.md). Headlines:
 ## Open questions
 
 - **Memory growth:** the per-sentence `AudioBuffer` cache is unbounded within a session (~30–60 s of listening ≈ a few MB; hours ≈ hundreds of MB). Needs an eviction policy (e.g., drop buffers > N behind the playhead).
-- **iOS/Safari behavior:** WebGPU availability, audio-unlock timing, and background-tab throttling are unverified.
+- **Physical-device behavior:** the WebKit-engine pass covers the engine, but mute-switch routing (`navigator.audioSession`), lock-screen/backgrounding, thermal/memory limits, and real WASM inference speed on phone silicon still need a hands-on iPhone/Android check. Note: over plain-http LAN the model re-downloads every visit (Cache API needs a secure context) — deploy target (GitHub Pages, https) won't have this issue.
 - **PDF paragraphing:** each page is currently one paragraph blob; real paragraph detection (line-gap heuristics) would read better.
 
 ## Next steps
