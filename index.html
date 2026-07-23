@@ -263,9 +263,9 @@ input[type=range]{accent-color:var(--brass);width:110px}
     </div>
     <div class="set-group">
       <h4>Streaming</h4>
-      <div class="set-row"><label for="buffer-ahead">Audio buffer</label><div style="display:flex;align-items:center;gap:8px"><input type="range" id="buffer-ahead" min="4" max="300" step="1"><span id="buffer-out" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);width:36px;text-align:right">–</span></div></div>
+      <div class="set-row"><label for="buffer-ahead">Audio buffer</label><div style="display:flex;align-items:center;gap:8px"><input type="range" id="buffer-ahead" min="4" max="300" step="1"><span id="buffer-out" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);width:36px;text-align:right">–</span><button class="hint-link" id="buffer-auto" title="Return to automatic sizing">auto</button></div></div>
       <p class="set-note" id="buffer-live">Nothing buffered yet.</p>
-      <p class="set-note">Seconds of speech synthesized ahead of the playhead. Bigger rides out slow synthesis on phones; smaller starts faster. Raises itself when playback stalls. On phones, playback holds until a full buffer is ready before starting.</p>
+      <p class="set-note">On phones the buffer sizes itself from the stream index — audio seconds generated per second (1+ streams, 1.5 is comfortable) — against what's left of the document. The slider overrides it; tap auto to hand control back. Playback holds until the buffer is ready before starting.</p>
     </div>
     <div class="set-group">
       <h4>Reading</h4>
@@ -599,6 +599,12 @@ function openDoc(doc){
     }
   }
   page.appendChild(frag);
+  state.totalChars = 0;
+  state.charsBefore = [];
+  for(let k = 0; k < state.flat.length; k++){
+    state.charsBefore[k] = state.totalChars;
+    state.totalChars += state.flat[k].text.length;
+  }
   player.curr = Math.min(doc.position || 0, state.flat.length - 1);
   markActive(player.curr, false);
   $("#transport").classList.add("visible");
@@ -607,6 +613,7 @@ function openDoc(doc){
   requestAnimationFrame(()=>{
     state.flat[player.curr]?.el.scrollIntoView({ block:"center", behavior:"instant" });
   });
+  maintainBuffer();   // mobile idle fill starts here if the model is already loaded
 }
 
 /* one delegated listener: tap any sentence to play from there */
@@ -850,6 +857,7 @@ async function ensureModel(){
     populateVoices();
     modelStatus("ready", `Ready · ${ttsKey.replace("|", " · ")}`);
     pruneOtherModels().catch(() => {}).finally(() => renderModelList());
+    maintainBuffer();   // mobile: start pre-generating for the open doc right away
   })().catch(err => { modelStatus("", "Model failed to load"); throw err; })
      .finally(() => { loadingModel = null; });
   return loadingModel;
@@ -917,7 +925,9 @@ let cacheTag = "";                  // voice|speed the cache was built with
 let genChain = Promise.resolve();   // serialize ONNX inference
 
 function cacheCheck(){
-  const tag = settings.voice + "|" + settings.speed;
+  /* doc id is part of the tag: cache keys are per-document sentence indices,
+     so a leftover buffer from another document must never survive a switch */
+  const tag = settings.voice + "|" + settings.speed + "|" + (state.doc?.id || "");
   if(tag !== cacheTag){ cache.clear(); cacheTag = tag; }
 }
 /* Keep the replay cache a window around the playhead — AudioBuffers are
@@ -936,8 +946,38 @@ function evictCache(i){
    contiguously cached; a stall in loop() calibrates the target. */
 const MIN_BUFFER = IS_MOBILE ? 10 : 4;                 // healthy floor, seconds
 const MAX_BUFFER = 300;
-const bufferTarget = () =>
-  Math.max(settings.bufferAhead > 0 ? settings.bufferAhead : (IS_MOBILE ? 30 : 8), MIN_BUFFER);
+
+/* Stream index (decisions #017): audio-seconds generated per wall-second,
+   measured on every generate and smoothed with an EMA. ≥1 means synthesis
+   outruns playback; ~1.5 is comfortable. It sizes the mobile buffer:
+     needed = remaining/S − remaining   (the deficit accrued over what's left)
+     target = needed × 1.1              (10% headroom), clamped [10, 300]
+   so S=1 → floor 10 s, S→0 → 300 s, and a 100 s doc at S=0.8 → ~27 s. */
+const stream = { index: 0, samples: 0, chars: 0, audioSecs: 0 };
+function noteGeneration(chars, audioSecs, wallSecs){
+  if(wallSecs <= 0 || audioSecs <= 0) return;
+  const s = audioSecs / wallSecs;
+  stream.index = stream.samples ? stream.index * 0.7 + s * 0.3 : s;
+  stream.samples++; stream.chars += chars; stream.audioSecs += audioSecs;
+  syncBufferUI(); syncBufferLive();
+}
+function resetStream(){
+  stream.index = 0; stream.samples = 0; stream.chars = 0; stream.audioSecs = 0;
+}
+function mobileAutoTarget(){
+  if(!stream.samples) return MAX_BUFFER;               // no throughput signal yet — assume the worst
+  const S = Math.max(stream.index, 0.01);
+  const secsPerChar = stream.audioSecs / Math.max(stream.chars, 1);
+  const start = Math.max(player.curr, 0);
+  const remainSecs = ((state.totalChars || 0) - (state.charsBefore?.[start] || 0)) * secsPerChar;
+  const needed = remainSecs * (1 / S - 1) * 1.1;
+  return Math.round(Math.min(MAX_BUFFER, Math.max(MIN_BUFFER, needed)));
+}
+const bufferTarget = () => {
+  if(settings.bufferAhead > 0)                         // manual slider override
+    return Math.min(MAX_BUFFER, Math.max(settings.bufferAhead, MIN_BUFFER));
+  return IS_MOBILE ? mobileAutoTarget() : 8;
+};
 function bufferAhead(){                                 // contiguous lead from the playhead
   let secs = 0, next = player.curr + 1;
   for(; next < state.flat.length; next++){
@@ -949,7 +989,13 @@ function bufferAhead(){                                 // contiguous lead from 
 }
 function maintainBuffer(){
   syncBufferLive();
-  if(!player.playing) return;
+  /* mobile pre-generates as soon as the model is ready and a doc is open —
+     no tap needed — so the first play starts against a warm buffer */
+  const idleFill = IS_MOBILE && !!ttsKey && state.flat.length > 0;
+  if(!player.playing && !idleFill) return;
+  cacheCheck();
+  const start = Math.max(player.curr, 0);
+  if(!player.playing && !cache.has(start)){ prefetch(start); return; }  // current line first (loop owns it while playing)
   const { secs, next } = bufferAhead();
   if(secs >= bufferTarget()) return;
   if(next < state.flat.length) prefetch(next);          // one at a time; refills on completion
@@ -1007,7 +1053,9 @@ function synth(text){
     const pieces = [];
     let sr = 24000, total = 0;
     for(const seg of splitForSynth(text)){
+      const t0 = performance.now();
       const r = await engineGenerate(seg);
+      noteGeneration(seg.length, r.audio.length / r.sampling_rate, (performance.now() - t0) / 1000);
       pieces.push(r.audio); sr = r.sampling_rate; total += r.audio.length;
     }
     const buf = actx().createBuffer(1, Math.max(total, 1), sr);
@@ -1080,8 +1128,9 @@ async function loop(ep){
       }
       if(ep !== player.epoch) return;
       cache.set(i, buf);
-      /* a cache miss mid-continuous-playback = an audible pause between lines */
-      if(player.contiguous) calibrateBuffer((performance.now() - stallStart) / 1000);
+      /* a cache miss mid-continuous-playback = an audible pause between lines.
+         Desktop only: mobile's target is derived from the stream index (#017) */
+      if(player.contiguous && !IS_MOBILE) calibrateBuffer((performance.now() - stallStart) / 1000);
     }
     if(player.needPreroll || (underrun && IS_MOBILE)){
       await preRoll(ep);                  // batch the wait: refill a whole window before resuming
@@ -1165,7 +1214,7 @@ document.addEventListener("keydown", e => {
 });
 
 /* voice + speed (mirrored in transport and settings drawer) */
-function setVoice(v){ settings.voice = v; $("#voice-quick").value = v; $("#voice-select").value = v; saveSettings(); }
+function setVoice(v){ settings.voice = v; $("#voice-quick").value = v; $("#voice-select").value = v; saveSettings(); resetStream(); }
 $("#voice-quick").addEventListener("change", e => setVoice(e.target.value));
 $("#voice-select").addEventListener("change", e => setVoice(e.target.value));
 function setSpeed(v){
@@ -1174,6 +1223,7 @@ function setSpeed(v){
   const label = settings.speed.toFixed(2).replace(/\.?0+$/,"") + "×";
   $("#speed-out").textContent = label; $("#speed2-out").textContent = label;
   saveSettings();
+  resetStream();   // speed changes both throughput and audio-per-char — remeasure
 }
 $("#speed").addEventListener("input", e => setSpeed(e.target.value));
 $("#speed2").addEventListener("input", e => setSpeed(e.target.value));
@@ -1185,7 +1235,9 @@ function syncBufferUI(){
 }
 function syncBufferLive(){
   if(!state.flat.length){ $("#buffer-live").textContent = "Nothing buffered yet."; return; }
-  $("#buffer-live").textContent = `Buffered ${bufferAhead().secs.toFixed(1)} s ahead · target ${bufferTarget()} s.`;
+  const idx = stream.samples ? stream.index.toFixed(2) : "–";
+  $("#buffer-live").textContent =
+    `Buffered ${bufferAhead().secs.toFixed(1)} s ahead · stream index ${idx} · target ${bufferTarget()} s.`;
 }
 $("#buffer-ahead").min = MIN_BUFFER;
 $("#buffer-ahead").addEventListener("input", e => {
@@ -1193,6 +1245,12 @@ $("#buffer-ahead").addEventListener("input", e => {
   saveSettings();
   syncBufferUI();
   maintainBuffer();   // top up (or stop early) against the new target right away
+});
+$("#buffer-auto").addEventListener("click", () => {
+  settings.bufferAhead = 0;
+  saveSettings();
+  syncBufferUI(); syncBufferLive();
+  maintainBuffer();
 });
 
 /* settings drawer */
@@ -1241,6 +1299,7 @@ async function engineChanged(){
   const wasPlaying = player.playing, i = player.curr;
   if(wasPlaying) stopAll();
   cache.clear();
+  resetStream();                     // a different engine has a different throughput
   workerRestart("engine changed");   // terminating the worker frees the old engine's memory
   if(wasPlaying) playFrom(i);
 }

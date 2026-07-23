@@ -11,7 +11,7 @@ Everything lives in `index.html`: `<style>` (design system), `<body>` (static sh
 | Parsing | file/pasted text → `{sections}` normalized structure | `importFile()`, `addDoc()`, `newId()`, `parsePlain/Markdown/Pdf/Epub`, `mdToSections()`, `chunkSentences()`, `blocksFromDom()` |
 | Rendering | library sidebar + reader page | `renderLibrary()`, `openDoc()`, `showHero()`, `removeDoc()` |
 | TTS engine | kokoro-js in a module worker (Blob URL), RPC, engine resolution, voices, model-cache manager | `WORKER_SRC`, `rpc()`, `engineLoad()`, `engineGenerate()`, `workerRestart()`, `ensureModel()`, `resolvedEngine()`, `populateVoices()`, `modelStatus()`, `modelCacheList()`, `modelCacheDelete()`, `clearModelCache()`, `pruneOtherModels()`, `DTYPE_FILE` |
-| Player | sentence queue, streaming buffer, playback, position | `player`, `playFrom()`, `loop()`, `synth()`, `splitForSynth()`, `prefetch()`, `maintainBuffer()`, `calibrateBuffer()`, `bufferTarget()`, `evictCache()`, `togglePlay()`, `step()`, `markActive()`, `savePosition()` |
+| Player | sentence queue, streaming buffer, stream index, playback, position | `player`, `playFrom()`, `loop()`, `preRoll()`, `synth()`, `splitForSynth()`, `prefetch()`, `maintainBuffer()`, `stream`/`noteGeneration()`/`mobileAutoTarget()`, `calibrateBuffer()`, `bufferTarget()`, `evictCache()`, `togglePlay()`, `step()`, `markActive()`, `savePosition()` |
 | UI wiring | transport, settings drawer, keyboard, drag-drop, file input | event listeners only — no logic beyond dispatch |
 | Init | restore settings/library, open most recent doc | bottom of the module |
 
