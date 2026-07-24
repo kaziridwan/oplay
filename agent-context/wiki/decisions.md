@@ -2,6 +2,16 @@
 
 ADR-style log. Newest at the top. Each entry should let a future agent understand *why* without re-deriving it. All entries below date from the initial build session (2026-07-23).
 
+## 020. Media Session integration at the `updateTransport()` choke point
+
+- **Status:** accepted (2026-07-24, from the handoff plan's task list)
+- **Context:** lock-screen and hardware-key control (task 4 of the handoff plan). Web Audio playback is invisible to the OS media stack unless the page declares itself via the Media Session API; iOS additionally needs the #009 `audioSession.type = "playback"` (already present) and, in practice, audible output (the #019 keep-alive guarantees that on mobile).
+- **Decision:** a single `mediaSession` block in the player section: (a) `navigator.mediaSession.playbackState` is set inside `updateTransport()` — the one function every play/pause/stop/seek path already funnels through — as `playing`, `paused` (doc open, not playing), or `none` (no doc); (b) `msUpdateMeta()` in `openDoc()` publishes `MediaMetadata` (doc title as track, "Oplay" as artist, 512 px canvas artwork drawn from the `--panel`/`--brass` tokens, cached as a data URL); (c) action handlers map `play`/`pause` → `togglePlay()` guards, `previoustrack`/`nexttrack` **and** `seekbackward`/`seekforward` → `step(∓1)` (some surfaces expose seek arrows, not track buttons), `stop` → `stopAll()`. Each `setActionHandler` is wrapped in try/catch — per-action support varies by platform.
+- **Rationale:** hooking the existing choke points means no new state and no way for the OS view to desync from the transport; sentence-steps are the app's only meaningful seek unit, so mapping seek actions to them beats implementing time-based `setPositionState` over irregular sentence buffers (skipped deliberately).
+- **Verified (Chrome new-headless):** metadata title/artist/artwork present after load; `playbackState` tracks load → `paused`, playback → `playing`, pause → `paused`, resume → `playing`. Lock-screen rendering on a physical phone remains a real-device task.
+- **Also:** added an inline SVG favicon (brass ring on `--panel`, matching the artwork) — the missing favicon was the one console 404 every load.
+- **Alternatives considered:** a muted `<audio>` element as the media anchor (rejected: second audio pipeline fighting the Web Audio one; the keep-alive already provides continuous rendering on mobile where it matters).
+
 ## 019. Screen-off survival: inaudible keep-alive source + recovery watchdog
 
 - **Status:** accepted (2026-07-23, user report: with the display off, a stalled stream never recovers)

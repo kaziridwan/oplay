@@ -6,7 +6,7 @@ The name "Oplay" (a play on "play" and various language prefixes) was finalized 
 
 ## Status
 
-**Working v1, feature-complete for the initial brief, untested on real devices.** The entire app is one file, `index.html` (~810 lines), generated in a single Claude chat session on 2026-07-23. It has passed static checks (Node syntax check, DOM id cross-reference) but has **not yet been run in a browser**. First task is a live smoke test — see `agent-context/plans/claude-code-handoff.md`.
+**Working v1, feature-complete, verified by scripted browser tests, live at https://kaziridwan.github.io/oplay/.** The entire app is one file, `index.html` (~1600 lines). The desktop smoke suite (all four format imports, WebGPU fp32 playback with audio verification, engine switch, persistence, Media Session) and the webgpu→wasm fallback suite both pass — see `agent-context/testing/README.md`. Mobile engine behavior is verified in scripted WebKit; a physical-phone pass is the remaining task — see `agent-context/plans/claude-code-handoff.md`.
 
 ## Tech stack
 
@@ -35,6 +35,7 @@ CLAUDE.md                           # you are here
 agent-context/
 ├── outline.md                      # project map: goals, scope, state, next steps
 ├── plans/claude-code-handoff.md    # live plan — read this first
+├── testing/                        # Playwright smoke/fallback suites + sample files (see its README)
 └── wiki/
     ├── index.md                    # wiki home
     ├── decisions.md                # ADR-style decision log

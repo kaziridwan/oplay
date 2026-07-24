@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Oplay — read anything aloud, in your browser</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23181c25'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%23d9a441' stroke-width='5'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,500;0,7..72,600;1,7..72,400&family=Archivo:wght@400;500;600&family=Spline+Sans+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -613,6 +614,7 @@ function openDoc(doc){
   markActive(player.curr, false);
   $("#transport").classList.add("visible");
   updateTransport();
+  msUpdateMeta();
   renderLibrary();
   requestAnimationFrame(()=>{
     state.flat[player.curr]?.el.scrollIntoView({ block:"center", behavior:"instant" });
@@ -1334,6 +1336,7 @@ function updateTransport(){
   const playing = player.playing && !player.paused;
   $("#ic-play").style.display = playing ? "none" : "";
   $("#ic-pause").style.display = playing ? "" : "none";
+  if(mediaSession) mediaSession.playbackState = playing ? "playing" : (state.flat.length ? "paused" : "none");
   if(state.flat.length && player.curr >= 0){
     const cur = Math.min(player.curr, state.flat.length - 1) + 1;
     $("#counter").innerHTML = `<b>${cur.toLocaleString()}</b> / ${state.flat.length.toLocaleString()}`;
@@ -1343,6 +1346,49 @@ function updateTransport(){
   syncDuration();
 }
 function setBusy(b){ $("#btn-play").classList.toggle("busy", b); }
+
+/* ---------------- Media Session — lock screen / hardware keys ---------------- */
+const mediaSession = "mediaSession" in navigator ? navigator.mediaSession : null;
+let msArtURL = null;
+function msArtwork(){
+  if(msArtURL !== null) return msArtURL;
+  try{
+    const css = getComputedStyle(document.documentElement);
+    const c = document.createElement("canvas"); c.width = c.height = 512;
+    const g = c.getContext("2d");
+    g.fillStyle = css.getPropertyValue("--panel").trim() || "#181c25";
+    g.fillRect(0, 0, 512, 512);
+    g.strokeStyle = css.getPropertyValue("--brass").trim() || "#d9a441";
+    g.lineWidth = 36;
+    g.beginPath(); g.arc(256, 256, 132, 0, Math.PI * 2); g.stroke();
+    msArtURL = c.toDataURL("image/png");
+  }catch{ msArtURL = ""; }
+  return msArtURL;
+}
+function msUpdateMeta(){
+  if(!mediaSession || !state.doc) return;
+  try{
+    const art = msArtwork();
+    mediaSession.metadata = new MediaMetadata({
+      title: state.doc.title, artist: "Oplay",
+      artwork: art ? [{ src: art, sizes: "512x512", type: "image/png" }] : [],
+    });
+  }catch{}
+}
+if(mediaSession){
+  const acts = {
+    play: ()=>{ if(!player.playing || player.paused) togglePlay(); },
+    pause: ()=>{ if(player.playing && !player.paused) togglePlay(); },
+    previoustrack: ()=>step(-1),
+    nexttrack: ()=>step(1),
+    /* some surfaces (watches, some cars) expose seek arrows, not track buttons */
+    seekbackward: ()=>step(-1),
+    seekforward: ()=>step(1),
+    stop: ()=>stopAll(),
+  };
+  for(const [action, fn] of Object.entries(acts))
+    try{ mediaSession.setActionHandler(action, fn); }catch{}   // per-action support varies
+}
 
 /* =================================================================
    UI WIRING

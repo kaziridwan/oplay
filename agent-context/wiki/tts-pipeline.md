@@ -73,6 +73,12 @@ Mobile WebKit and Chrome also refuse to produce sound from an AudioContext that 
 - iOS reports `"interrupted"` (not `"suspended"`) after calls/backgrounding, so every resume check goes through `resumeCtx()` which tests `state !== "running"`; `visibilitychange`/`pageshow`/`focus` listeners re-resume when the tab comes back mid-playback.
 - **Screen-off survival (decisions #019):** iOS freezes a locked/backgrounded tab the moment it stops audibly rendering. `keepAliveStart()` (from the play gesture until stop/end) loops an inaudible ~-120 dB source so the session renders through every synthesis gap; the mobile **recovery watchdog** (`beat()` heartbeats + a 5 s interval) resumes the context and rebuilds playback via `playFrom(curr)` if nothing has beat for 45 s with no generate in flight. Don't remove the keep-alive "whisper" samples — pure digital silence gets classified as not-playing on some iOS builds.
 
+## Media Session — lock screen / hardware keys (decisions #020)
+
+- `updateTransport()` mirrors the transport into `navigator.mediaSession.playbackState` (`playing` / `paused` / `none` when no doc); `openDoc()` publishes `MediaMetadata` via `msUpdateMeta()` (doc title, artist "Oplay", canvas-drawn brass-ring artwork from the design tokens).
+- Action handlers: `play`/`pause` → `togglePlay()`, `previoustrack`/`nexttrack`/`seekbackward`/`seekforward` → `step(±1)`, `stop` → `stopAll()`. No `setPositionState` — sentence steps are the app's seek unit; there is no meaningful time axis over irregular sentence buffers.
+- Verified in Chrome new-headless (state transitions + metadata). What lock screens actually render with a Web-Audio-only source is a physical-device question — on iOS the #019 keep-alive should keep the session "audible" enough to count.
+
 ## Pause / stop / step
 
 - **Pause** (`togglePlay` while playing): `audioCtx.suspend()` — output freezes mid-sample; the pending `onended` just waits. Resume: `audioCtx.resume()`. No epoch change.
@@ -85,4 +91,4 @@ Mobile WebKit and Chrome also refuse to produce sound from an AudioContext that 
 - Time-to-first-audio on a cold sentence = one `tts.generate` call for the first slice (typically well under real-time on WebGPU; WASM is slow on phone-class hardware — the busy pulse covers it, and the mobile `SYNTH_CAP` shortens the first slice). Prefetch hides subsequent gaps unless the user outruns it by seeking. The main thread stays responsive throughout — inference lives in the worker.
 - **Cache** is a sliding window around the playhead (`evictCache`); re-tapping a sentence far outside it re-synthesizes.
 - **No word-level timing**: Kokoro gives no timestamps through this API path; highlighting is sentence-granular by design.
-- **Tab backgrounding / lock screen**: no Media Session API yet (plan task #4); background-tab timer throttling may also stall the JS loop between sentences — verify during the smoke test.
+- **Tab backgrounding (desktop)**: verified 2026-07-24 — playback keeps advancing with another tab focused. By construction the loop waits on `AudioBufferSource.onended` (audio clock) and worker messages, neither throttled while the tab is audible; the only timer in the path is `savePosition`'s 500 ms debounce, which hidden-tab clamping stretches to ≥1 s (harmless). Lock-screen controls: see "Media Session" above.
