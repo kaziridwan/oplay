@@ -250,6 +250,8 @@ input[type=range]{accent-color:var(--brass);width:110px}
         <option value="auto">Auto (recommended)</option><option value="webgpu">WebGPU</option><option value="wasm">WASM</option></select></div>
       <div class="set-row"><label for="dtype-select">Precision</label><select id="dtype-select">
         <option value="auto">Auto</option><option value="fp32">fp32</option><option value="fp16">fp16</option><option value="q8">q8</option><option value="q4">q4</option></select></div>
+      <div class="set-row"><label>Parallel synthesis</label><button class="toggle" id="toggle-parallel" role="switch" aria-checked="false"><i></i></button></div>
+      <p class="set-note">Parallel synthesis runs two engines side by side — roughly double the speed, double the memory. Changing it reloads the model.</p>
       <p class="set-note">WebGPU runs on your GPU and is much faster; WASM is the reliable fallback. Changing either reloads the model (~80–330&nbsp;MB, cached by your browser after the first download).</p>
       <button class="btn-line" id="btn-load-model" style="margin-top:12px">Load model now</button>
     </div>
@@ -263,7 +265,7 @@ input[type=range]{accent-color:var(--brass);width:110px}
     </div>
     <div class="set-group">
       <h4>Streaming</h4>
-      <div class="set-row"><label for="buffer-ahead">Audio buffer</label><div style="display:flex;align-items:center;gap:8px"><input type="range" id="buffer-ahead" min="4" max="300" step="1"><span id="buffer-out" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);width:36px;text-align:right">–</span><button class="hint-link" id="buffer-auto" title="Return to automatic sizing">auto</button></div></div>
+      <div class="set-row"><label for="buffer-ahead">Audio buffer</label><div style="display:flex;align-items:center;gap:8px"><input type="range" id="buffer-ahead" min="4" max="120" step="1"><span id="buffer-out" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);width:36px;text-align:right">–</span><button class="hint-link" id="buffer-auto" title="Return to automatic sizing">auto</button></div></div>
       <p class="set-note" id="duration-note">No document open.</p>
       <p class="set-note" id="buffer-live">Nothing buffered yet.</p>
       <p class="set-note">On phones the buffer sizes itself from the stream index — audio seconds generated per second (1+ streams, 1.5 is comfortable) — against what's left of the document. The slider overrides it; tap auto to hand control back. Playback holds until the buffer is ready before starting.</p>
@@ -358,6 +360,7 @@ const DEFAULTS = { voice:"af_heart", speed:1, device:"auto", dtype:"auto", autos
   bufferAhead:0,        // streaming buffer target seconds; 0 = auto
   modelCache:true,      // persist model downloads in IndexedDB
   keepAllModels:false,  // keep every precision variant, not just the one in use
+  parallel:IS_MOBILE,   // two engines synthesize side by side (double speed, double memory)
 };
 const settings = Object.assign({}, DEFAULTS, (await idbGet("kv","settings")) || {});
 const saveSettings = ()=>idbPut("kv", {...settings}, "settings");
@@ -687,7 +690,15 @@ self.fetch = async (input, init) => {
   const method = (init && init.method) || (typeof input === "object" && input.method) || "GET";
   if (!cacheEnabled || method !== "GET" || !/huggingface\.co|hf\.co/.test(url)) return realFetch(input, init);
   const hit = await idb("readonly", ["files"], f => f.get(url)).catch(() => null);
-  if (hit) return new Response(hit, { status: 200 });
+  /* Content-Length matters: without it transformers.js takes its expand-buffer
+     slow path, which is where cache-hit consumption wedged under a concurrent
+     inference (decisions #018) */
+  if (hit) return new Response(hit, { status: 200, headers: { "Content-Length": String(hit.byteLength) } });
+  /* never hang forever on a dead connection (e.g. the network changed
+     mid-fetch) — a rejection lets the caller and watchdogs recover */
+  if (!init) init = {};
+  if (!init.signal && typeof AbortSignal !== "undefined" && AbortSignal.timeout)
+    init.signal = AbortSignal.timeout(300000);
   const resp = await realFetch(input, init);
   if (resp.ok) resp.clone().arrayBuffer().then(b =>
     idb("readwrite", ["files", "meta"], (f, m) => (m.put(b.byteLength, url), f.put(b, url)))
@@ -695,10 +706,25 @@ self.fetch = async (input, init) => {
   return resp;
 };
 let tts = null;
-self.onmessage = async (e) => {
+const WID = Math.random().toString(36).slice(2, 6);   // per-worker tag for log correlation
+/* surface silent failures: an unhandled rejection inside the engine's lazy
+   init (espeak, voice fetch) would otherwise leave a generate pending forever
+   with no trace anywhere */
+self.addEventListener("unhandledrejection", (e) =>
+  console.error("[tts-worker " + WID + "] unhandled rejection:", String((e.reason && e.reason.message) || e.reason).slice(0, 300)));
+self.addEventListener("error", (e) =>
+  console.error("[tts-worker " + WID + "] error:", String(e.message || e).slice(0, 300)));
+/* one ONNX session per worker and it is NOT reentrant: onmessage handlers are
+   async, so without this chain two generate messages would run concurrently
+   on the same session and wedge it. Parallelism lives ACROSS workers. */
+let queue = Promise.resolve();
+self.onmessage = (e) => {
   const msg = e.data;
+  if (msg.op === "config") { cacheEnabled = msg.cache !== false; return; }
+  queue = queue.then(() => handle(msg)).catch(() => {});
+};
+async function handle(msg) {
   try {
-    if (msg.op === "config") { cacheEnabled = msg.cache !== false; return; }
     if (msg.op === "load") {
       cacheEnabled = msg.cache !== false;
       /* One cache to manage: stop transformers.js from double-caching in the
@@ -715,6 +741,15 @@ self.onmessage = async (e) => {
         progress_callback: (p) => self.postMessage({ id: msg.id, progress: {
           status: p.status, file: p.file || "", loaded: p.loaded || 0, total: p.total || 0 } }),
       });
+      /* warm up SERIALLY at load (the other slot is idle during loads):
+         espeak init, the voice fetch, and first-inference memory growth all
+         happen here, so a cold first generate never races another worker's
+         inference — that race wedges WebKit (decisions #018). Best-effort. */
+      try {
+        await tts.generate("Ready.", { voice: msg.voice || "af_heart", speed: 1 });
+      } catch (e) {
+        console.warn("[tts-worker " + WID + "] warmup failed:", String((e && e.message) || e).slice(0, 200));
+      }
       self.postMessage({ id: msg.id, result: { voices: Object.keys(tts.voices || {}) } });
     } else if (msg.op === "generate") {
       const audio = await tts.generate(msg.text, { voice: msg.voice, speed: msg.speed });
@@ -727,41 +762,75 @@ self.onmessage = async (e) => {
 };
 `;
 
-let ttsWorker = null, rpcSeq = 0;
-const rpcPending = new Map();
-function workerStart(){
-  if(ttsWorker) return ttsWorker;
+/* Worker pool (decisions #018): each slot is an independent engine in its own
+   worker. WASM inference is single-threaded, so on multi-core phones two
+   engines synthesizing different sentences nearly double throughput — at the
+   cost of one model's memory per slot (settings.parallel gates slot 2). */
+let rpcSeq = 0;
+const pool = [];            // [{ worker, pending: Map(id -> handlers) }]
+let poolInflight = 0;
+const poolSize = () => (settings.parallel ? 2 : 1);
+function slotStart(slot){
+  if(slot.worker) return slot;
   const url = URL.createObjectURL(new Blob([WORKER_SRC], { type:"text/javascript" }));
-  ttsWorker = new Worker(url, { type:"module" });
-  ttsWorker.onmessage = e => {
+  slot.worker = new Worker(url, { type:"module" });
+  slot.worker.onmessage = e => {
     const { id, progress, result, error } = e.data;
-    const h = rpcPending.get(id);
+    const h = slot.pending.get(id);
     if(!h) return;
     if(progress){ h.onProgress?.(progress); return; }
-    rpcPending.delete(id);
+    slot.pending.delete(id);
     error ? h.reject(new Error(error)) : h.resolve(result);
   };
-  ttsWorker.onerror = ev => workerRestart(ev.message || "TTS worker crashed");
-  return ttsWorker;
+  slot.worker.onerror = ev => workerRestart(ev.message || "TTS worker crashed");
+  return slot;
 }
 function workerRestart(reason){
-  for(const h of rpcPending.values()) h.reject(new Error(reason || "engine restarted"));
-  rpcPending.clear();
-  ttsWorker?.terminate();
-  ttsWorker = null;
+  for(const slot of pool){
+    for(const h of slot.pending.values()) h.reject(new Error(reason || "engine restarted"));
+    slot.pending.clear();
+    slot.worker?.terminate();
+  }
+  pool.length = 0;
   ttsKey = "";
 }
-function rpc(payload, onProgress){
+function rpc(slot, payload, onProgress){
   return new Promise((resolve, reject) => {
     const id = ++rpcSeq;
-    rpcPending.set(id, { resolve, reject, onProgress });
-    workerStart().postMessage({ ...payload, id });
+    slot.pending.set(id, { resolve, reject, onProgress });
+    slotStart(slot).worker.postMessage({ ...payload, id });
   });
 }
-const engineLoad = (device, dtype, onProgress) =>
-  rpc({ op:"load", model: MODEL_ID, device, dtype, cache: settings.modelCache }, onProgress);
-const engineGenerate = (text) =>
-  rpc({ op:"generate", text, voice: settings.voice, speed: +settings.speed });
+const poolBroadcast = (msg) => { for(const s of pool) s.worker?.postMessage(msg); };
+/* tiny read-only debug surface — inspectable from a phone's remote inspector */
+window.__oplay = {
+  get pool(){ return pool.map(s => ({ up: !!s.worker, pending: s.pending.size })); },
+  get inflight(){ return poolInflight; },
+  get ttsKey(){ return ttsKey; },
+};
+/* slots load sequentially: slot 1's download fills the IDB cache, so slot 2
+   initializes from disk instead of re-downloading */
+async function engineLoad(device, dtype, onProgress){
+  while(pool.length < poolSize()) pool.push({ worker: null, pending: new Map() });
+  let first;
+  for(let k = 0; k < pool.length; k++){
+    if(k > 0) modelStatus("loading", `Preparing engine ${k + 1}…`);
+    const r = await rpc(pool[k], { op:"load", model: MODEL_ID, device, dtype, cache: settings.modelCache,
+                                   voice: settings.voice },
+                        k === 0 ? onProgress : null);
+    if(k === 0) first = r;
+  }
+  return first;
+}
+/* least-loaded dispatch; brackets the active wall-time the stream index needs */
+function engineGenerate(text){
+  const slot = pool.reduce((a, b) => (a.pending.size <= b.pending.size ? a : b), pool[0]);
+  if(poolInflight++ === 0) stream.activeStart = performance.now();
+  return rpc(slot, { op:"generate", text, voice: settings.voice, speed: +settings.speed })
+    .finally(() => {
+      if(--poolInflight === 0) stream.activeWall += performance.now() - stream.activeStart;
+    });
+}
 
 /* ---------------- Model cache manager (decisions #015) ----------------
    Page-side view of the worker's oplay-model-cache db (same origin, shared).
@@ -857,6 +926,7 @@ async function ensureModel(){
     }
     populateVoices();
     modelStatus("ready", `Ready · ${ttsKey.replace("|", " · ")}`);
+    beat();             // fresh engines: reset the watchdog clock before filling starts
     pruneOtherModels().catch(() => {}).finally(() => renderModelList());
     maintainBuffer();   // mobile: start pre-generating for the open doc right away
   })().catch(err => { modelStatus("", "Model failed to load"); throw err; })
@@ -919,11 +989,68 @@ const resumeCtx = ()=>{ if(audioCtx && audioCtx.state !== "running") audioCtx.re
 document.addEventListener("visibilitychange", ()=>{
   if(!document.hidden && player.playing && !player.paused) resumeCtx();
 });
+addEventListener("pageshow", ()=>{ if(player.playing && !player.paused) resumeCtx(); });
+addEventListener("focus", ()=>{ if(player.playing && !player.paused) resumeCtx(); });
 
-const player = { epoch:0, playing:false, paused:false, curr:-1, source:null, contiguous:false, needPreroll:false };
+/* Mobile keep-alive (decisions #019): iOS freezes a backgrounded tab the
+   moment its audio goes silent — a synthesis gap with the screen off would
+   freeze timers, workers, and the loop, and playback would never resume.
+   A looping source at ~-120 dB keeps the audio session rendering through
+   every gap so the page stays alive while playing. */
+let keepAlive = null;
+function keepAliveStart(){
+  if(!IS_MOBILE || keepAlive) return;
+  const ctx = actx();
+  const buf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+  const ch = buf.getChannelData(0);
+  /* a whisper instead of digital zero — some iOS builds treat pure silence
+     as "not playing" and suspend the session anyway */
+  for(let i = 0; i < ch.length; i += 997) ch[i] = 1e-4;
+  const src = ctx.createBufferSource();
+  src.buffer = buf; src.loop = true;
+  const g = ctx.createGain(); g.gain.value = 0.01;
+  src.connect(g); g.connect(ctx.destination);
+  src.start();
+  keepAlive = { src, g };
+}
+function keepAliveStop(){
+  try{ keepAlive?.src.stop(); }catch{}
+  try{ keepAlive?.g.disconnect(); }catch{}
+  keepAlive = null;
+}
+
+const player = { epoch:0, playing:false, paused:false, curr:-1, source:null, contiguous:false, needPreroll:false,
+  lastBeat: Date.now() };   // MUST start non-zero: the watchdog compares against it before the first beat
+const beat = ()=>{ player.lastBeat = Date.now(); };
+
+/* Recovery watchdog (decisions #019, mobile): if iOS froze the tab anyway
+   (screen off during a silent moment) and later thawed it, the loop can be
+   wedged on promises that died with the freeze. When playback claims to be
+   live but nothing has moved and no synthesis is in flight, rebuild from the
+   current sentence. Wake signals above handle the plain suspended-context case. */
+if(IS_MOBILE) setInterval(()=>{
+  const idle = Date.now() - player.lastBeat;
+  if(player.playing && !player.paused){
+    resumeCtx();
+    if(idle > 45000 && poolInflight === 0){
+      toast("Recovering playback…");
+      playFrom(player.curr);
+    } else if(idle > 120000 && poolInflight > 0){
+      /* generates in flight but nothing has completed in 2 min: a wedged
+         engine. Rebuild the pool and restart from the current sentence. */
+      toast("Speech engine stalled — restarting it…");
+      const i = player.curr;
+      stopAll();
+      workerRestart("engine stalled");
+      playFrom(i);
+    }
+  } else if(!player.playing && poolInflight > 0 && idle > 120000){
+    workerRestart("engine stalled");   // idle fill wedged; next play reloads the model
+    modelStatus("", "Model not loaded");
+  }
+}, 5000);
 const cache = new Map();            // sentence index -> AudioBuffer
-let cacheTag = "";                  // voice|speed the cache was built with
-let genChain = Promise.resolve();   // serialize ONNX inference
+let cacheTag = "";                  // voice|speed|doc the cache was built with
 
 function cacheCheck(){
   /* doc id is part of the tag: cache keys are per-document sentence indices,
@@ -946,24 +1073,26 @@ function evictCache(i){
    synthesizing ahead in the background until bufferTarget() seconds are
    contiguously cached; a stall in loop() calibrates the target. */
 const MIN_BUFFER = IS_MOBILE ? 10 : 4;                 // healthy floor, seconds
-const MAX_BUFFER = 300;
+const MAX_BUFFER = 120;
 
-/* Stream index (decisions #017): audio-seconds generated per wall-second,
-   measured on every generate and smoothed with an EMA. ≥1 means synthesis
-   outruns playback; ~1.5 is comfortable. It sizes the mobile buffer:
+/* Stream index (decisions #017/#018): audio-seconds generated per second of
+   *active* wall-time (time with ≥1 generate in flight — per-call ratios would
+   undercount a parallel pool). ≥1 means synthesis outruns playback; ~1.5 is
+   comfortable. It sizes the mobile buffer:
      needed = remaining/S − remaining   (the deficit accrued over what's left)
-     target = needed × 1.1              (10% headroom), clamped [10, 300]
-   so S=1 → floor 10 s, S→0 → 300 s, and a 100 s doc at S=0.8 → ~27 s. */
-const stream = { index: 0, samples: 0, chars: 0, audioSecs: 0 };
-function noteGeneration(chars, audioSecs, wallSecs){
-  if(wallSecs <= 0 || audioSecs <= 0) return;
-  const s = audioSecs / wallSecs;
-  stream.index = stream.samples ? stream.index * 0.7 + s * 0.3 : s;
+     target = needed × 1.1              (10% headroom), clamped [10, 120]. */
+const stream = { index: 0, samples: 0, chars: 0, audioSecs: 0, activeStart: 0, activeWall: 0 };
+function noteGeneration(chars, audioSecs){
+  if(audioSecs <= 0) return;
   stream.samples++; stream.chars += chars; stream.audioSecs += audioSecs;
+  const wallMs = stream.activeWall + (poolInflight > 0 ? performance.now() - stream.activeStart : 0);
+  if(wallMs > 0) stream.index = stream.audioSecs / (wallMs / 1000);
   syncBufferUI(); syncBufferLive();
 }
 function resetStream(){
   stream.index = 0; stream.samples = 0; stream.chars = 0; stream.audioSecs = 0;
+  stream.activeWall = 0;
+  stream.activeStart = performance.now();   // restart the clock for any generate in flight
 }
 /* measured audio-seconds per character; heuristic (speed-adjusted) until the
    first generate has been timed */
@@ -1002,7 +1131,12 @@ function maintainBuffer(){
   if(!player.playing && !cache.has(start)){ prefetch(start); return; }  // current line first (loop owns it while playing)
   const { secs, next } = bufferAhead();
   if(secs >= bufferTarget()) return;
-  if(next < state.flat.length) prefetch(next);          // one at a time; refills on completion
+  /* keep every pool slot busy; refills on each completion */
+  let pending = 0;
+  for(const k of cache.keys()) if(typeof k === "string" && k.startsWith("pending:")) pending++;
+  for(let j = next; j < state.flat.length && pending < poolSize(); j++){
+    if(!cache.has(j) && !cache.has("pending:" + j)){ prefetch(j); pending++; }
+  }
 }
 /* Mobile pre-roll (decisions #016): hold playback — at start, and again after
    a mid-play underrun — until a full buffer window is cached ahead of the
@@ -1014,6 +1148,7 @@ async function preRoll(ep){
   while(ep === player.epoch && player.playing){
     const { secs, next } = bufferAhead();
     if(secs >= bufferTarget() || next >= state.flat.length) break;
+    beat();
     $("#counter").innerHTML = `buffering <b>${Math.floor(secs)} s</b> / ${bufferTarget()} s`;
     maintainBuffer();
     await new Promise(r => setTimeout(r, 250));
@@ -1052,42 +1187,42 @@ function splitForSynth(text){
   if(rest) parts.push(rest);
   return parts;
 }
-function synth(text){
-  const p = genChain.then(async () => {
-    const pieces = [];
-    let sr = 24000, total = 0;
-    for(const seg of splitForSynth(text)){
-      const t0 = performance.now();
-      const r = await engineGenerate(seg);
-      noteGeneration(seg.length, r.audio.length / r.sampling_rate, (performance.now() - t0) / 1000);
-      pieces.push(r.audio); sr = r.sampling_rate; total += r.audio.length;
-    }
-    const buf = actx().createBuffer(1, Math.max(total, 1), sr);
-    const ch = buf.getChannelData(0);
-    let off = 0;
-    for(const d of pieces){ ch.set(d, off); off += d.length; }
-    return buf;
-  });
-  genChain = p.catch(()=>{});
-  return p;
+async function synth(text){
+  /* segments fan out across the pool; Promise.all keeps their order */
+  const rs = await Promise.all(splitForSynth(text).map(async seg => {
+    const r = await engineGenerate(seg);
+    noteGeneration(seg.length, r.audio.length / r.sampling_rate);
+    return r;
+  }));
+  let sr = 24000, total = 0;
+  for(const r of rs){ sr = r.sampling_rate; total += r.audio.length; }
+  const buf = actx().createBuffer(1, Math.max(total, 1), sr);
+  const ch = buf.getChannelData(0);
+  let off = 0;
+  for(const r of rs){ ch.set(r.audio, off); off += r.audio.length; }
+  return buf;
 }
 function prefetch(i){
   if(i < 0 || i >= state.flat.length || cache.has(i) || cache.has("pending:"+i)) return;
   cache.set("pending:"+i, true);
   const tag = cacheTag;
   synth(state.flat[i].text)
-    .then(buf => { if(tag === cacheTag) cache.set(i, buf); })
-    .catch(()=>{})
-    .finally(()=> { cache.delete("pending:"+i); maintainBuffer(); });
+    .then(buf => {
+      if(tag === cacheTag) cache.set(i, buf);
+      else console.warn("prefetch", i, "dropped: cache tag changed", tag, "->", cacheTag);
+    })
+    .catch(err => console.warn("prefetch", i, "failed:", err?.message || err))
+    .finally(()=> { cache.delete("pending:"+i); beat(); maintainBuffer(); });
 }
 function playBuffer(buf){
   return new Promise(res => {
     const src = actx().createBufferSource();
     src.buffer = buf;
     src.connect(actx().destination);
-    src.onended = res;
+    src.onended = ()=>{ beat(); res(); };
     player.source = src;
     resumeCtx();
+    beat();
     src.start();
   });
 }
@@ -1096,6 +1231,7 @@ function stopAll(){
   player.epoch++;
   player.playing = false; player.paused = false;
   stopSource();
+  keepAliveStop();
   resumeCtx();
   updateTransport();
 }
@@ -1106,6 +1242,7 @@ async function playFrom(i){
   const ep = ++player.epoch;
   stopSource();
   unlockAudio();   // runs synchronously inside the tap that started playback
+  keepAliveStart();
   player.playing = true; player.paused = false; player.curr = i;
   player.contiguous = false;   // a fresh start's wait is latency, not a stall — don't calibrate on it
   player.needPreroll = true;   // mobile holds the first sound until a full window is buffered
@@ -1117,6 +1254,7 @@ async function playFrom(i){
 async function loop(ep){
   while(ep === player.epoch && player.playing && player.curr < state.flat.length){
     const i = player.curr;
+    beat();
     cacheCheck();
     evictCache(i);
     markActive(i, true); savePosition(i); updateTransport();
@@ -1151,7 +1289,7 @@ async function loop(ep){
   }
   if(ep === player.epoch){
     player.playing = false; player.paused = false;
-    setBusy(false); updateTransport();
+    setBusy(false); keepAliveStop(); updateTransport();
     if(player.curr >= state.flat.length) toast("Reached the end.");
   }
 }
@@ -1368,7 +1506,12 @@ $("#toggle-cache").addEventListener("click", e => {
   settings.modelCache = !settings.modelCache;
   setToggle(e.currentTarget, settings.modelCache);
   saveSettings();
-  ttsWorker?.postMessage({ op: "config", cache: settings.modelCache });
+  poolBroadcast({ op: "config", cache: settings.modelCache });
+});
+$("#toggle-parallel").addEventListener("click", e => {
+  settings.parallel = !settings.parallel;
+  setToggle(e.currentTarget, settings.parallel);
+  engineChanged();   // pool size changes → rebuild the engines
 });
 $("#toggle-keep-models").addEventListener("click", e => {
   settings.keepAllModels = !settings.keepAllModels;
@@ -1408,6 +1551,7 @@ syncBufferUI();
 $("#toggle-scroll").classList.toggle("on", settings.autoscroll);
 setToggle($("#toggle-cache"), settings.modelCache);
 setToggle($("#toggle-keep-models"), settings.keepAllModels);
+setToggle($("#toggle-parallel"), settings.parallel);
 renderModelList();
 populateVoices();
 state.docs = ((await idbAll("docs")) || []).sort((a,b)=>b.lastOpenedAt - a.lastOpenedAt);

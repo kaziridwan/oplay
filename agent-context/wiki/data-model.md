@@ -48,11 +48,12 @@ Single key **`"settings"`**:
   device: "auto" | "webgpu" | "wasm",
   dtype:  "auto" | "fp32" | "fp16" | "q8" | "q4",
   autoscroll: true,
-  bufferAhead: 0,           // manual buffer override in seconds (slider), max 300. 0 = auto:
-                            // mobile derives the target from the stream index (decisions #017),
+  bufferAhead: 0,           // manual buffer override in seconds (slider), max 120. 0 = auto:
+                            // mobile derives the target from the stream index (decisions #017/#018),
                             // desktop defaults to 8 s and the stall calibrator (#013) may write here.
   modelCache: true,         // persist model downloads in the oplay-model-cache db (decisions #014/#015)
   keepAllModels: false,     // keep every precision variant vs prune to the one in use (#015)
+  parallel: IS_MOBILE,      // two-engine worker pool: ~2× synthesis speed, ~2× memory (#018)
 }
 ```
 

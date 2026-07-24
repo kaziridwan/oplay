@@ -49,7 +49,7 @@ tap sentence ─────────────► playFrom(i) ──► en
 Two primitives keep the async code safe; both are essential:
 
 1. **`player.epoch`** — a monotonically increasing integer. Every seek/stop bumps it; `loop()` and `playFrom()` re-check `ep === player.epoch` after **every** `await`. A stale loop silently returns. If you add any new `await` inside the playback path, add the epoch check after it.
-2. **`genChain`** — a self-extending promise chain that serializes all synthesis (the ONNX session in the worker is single-flight). `prefetch()` rides the same chain, so lookahead never races the foreground synthesis. The chain swallows its own rejections (`genChain = p.catch(()=>{})`) so one failure doesn't poison it. Inference itself runs in the TTS worker (decisions #012) — the main thread only awaits RPC promises, so the UI stays live during synthesis.
+2. **The worker pool** (decisions #012/#018) — inference runs in 1–2 dedicated workers; each worker's ONNX session is single-flight by construction, `maintainBuffer()` caps pending prefetches at `poolSize()`, and every result is keyed by sentence index so completion order is irrelevant. The main thread only awaits RPC promises, so the UI stays live during synthesis. (The old `genChain` serializer is gone.)
 
 Pause is a third, orthogonal mechanism: `AudioContext.suspend()` freezes output without touching epoch or the chain (decisions #004).
 
